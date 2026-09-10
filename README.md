@@ -277,7 +277,7 @@ tasch/
 │   ├── scheduler/              # Min-heap queue, Job/JobGroup, fairshare, hooks
 │   ├── matchmaker/             # Google CEL evaluator
 │   └── discovery/              # Memberlist gossip + EventHooks (optional encryption)
-├── api/v1/scheduler.proto      # 9 gRPC RPCs
+├── api/v1/scheduler.proto      # 15 gRPC RPCs
 ├── build.sh                    # Cross-platform build script (6 targets)
 ├── Makefile
 └── test.sh                     # 13-scenario integration test
@@ -290,6 +290,7 @@ tasch/
 | [Setup Guide](docs/SETUP.md) | Installation, deployment, TLS, systemd, cross-platform |
 | [User Guide](docs/USER_GUIDE.md) | All commands, CEL syntax, training workflows |
 | [API Reference](docs/API.md) | gRPC RPCs and Protobuf messages |
+| [Aerie](../aerie) | Web console — submit, cancel, follow logs, cordon nodes, reservations |
 | [Security](SECURITY.md) | Threat model, what is and is not protected, safe deployment |
 | [Architecture](docs/ARCHITECTURE.md) | System design, persistence, circuit breaker, GPU tracking |
 | [Development](docs/DEVELOPMENT.md) | Building, testing, cross-compilation, code patterns |

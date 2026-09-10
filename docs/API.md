@@ -2,7 +2,7 @@
 
 **Proto:** `api/v1/scheduler.proto` | **Default port:** 50051 | **Optional TLS**
 
-## SchedulerService (8 RPCs)
+## SchedulerService (15 RPCs)
 
 | RPC | Description |
 |-----|-------------|
@@ -14,6 +14,13 @@
 | `WorkerStatus` | Cluster nodes + ClassAds (OS, arch, GPU info) |
 | `ListJobs` | List all jobs (filterable by state) |
 | `ReportResult` | Worker reports completion (internal) |
+| `ClusterStatus` | Report leader/follower role in HA cluster |
+| `CordonNode` | Cordon or drain a node (stop/cancel dispatches) |
+| `CreateReservation` | Reserve nodes for a future time window |
+| `DeleteReservation` | Delete an existing reservation |
+| `ListReservations` | List reservations |
+| `AcknowledgeStart` | Worker confirms job start (authenticated) |
+| `WatchDispatch` | Stream dispatches to a worker (replaces ZeroMQ) |
 
 ### SubmitJob
 

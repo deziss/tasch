@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Docker: a `Dockerfile` (multi-stage, `make build`'s own flags reused so the image and the
+  bare-metal binary cannot drift) and `configs/config.docker.yaml`, a container-oriented default
+  with the HTTP API enabled. Composed with Aerie's own Docker support via `aerie/docker-compose.yml`.
+  Per-job `--cpus`/`--memory` enforcement still needs the systemd unit — a plain container has
+  no cgroup delegation to give a job's children — see the Dockerfile's own note and SECURITY.md.
+
 ## [v0.9.0] — 2026-09-08
 
 Correctness, security, and release-engineering release. Four crash- or wedge-class defects are

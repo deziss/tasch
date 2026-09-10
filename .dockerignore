@@ -1,1 +1,48 @@
 graphify-out/
+
+# --- Build output (rebuilt inside the image) ---
+bin/
+dist/
+*.exe
+*.deb
+*.rpm
+*.tar.gz
+coverage.out
+coverage.txt
+*.test
+*.prof
+
+# --- Runtime state ---
+*.db
+*.pid
+*.log
+.tasch/
+
+# --- Credentials and keys ---
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+config.local.yaml
+principals.yaml
+secrets/
+.env
+.env.*
+!.env.example
+
+# --- VCS and agent tooling: irrelevant to the build, and no reason to widen the build context ---
+.git/
+.github/
+.claude/
+.agents/
+.agent/
+.specify/
+.cursor/
+.aider*
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db

@@ -53,6 +53,15 @@ sudo rpm -i tasch-0.9.0-1.x86_64.rpm
 ```
 After installation, the binary is at `/usr/bin/tasch`, and the configuration is at `/etc/tasch/config.yaml`.
 
+### Docker
+```bash
+docker build -t tasch .
+docker run -p 50051:50051 -p 9090:9090 -p 8080:8080 -v tasch-data:/var/lib/tasch tasch
+```
+Ships `configs/config.docker.yaml` at `/etc/tasch/config.yaml` — role `both`, HTTP API enabled
+on all interfaces inside the container. Mount your own config over it for anything past a
+single-node trial. To run Tasch and [Aerie](../aerie) together, see `aerie/docker-compose.yml`.
+
 ## Quick Start
 
 ```bash

@@ -1,0 +1,46 @@
+# Config for the container image, baked in at /etc/tasch/config.yaml.
+#
+# Distinct from configs/config.default.yaml: that one assumes a bare-metal `tasch setup` run and
+# talks to itself over loopback. This one assumes docker-compose, where "this node" needs a
+# name other services can route to and the API needs to listen on more than loopback to be
+# reachable from another container.
+role: both
+node_name: tasch
+master_addr: tasch          # this compose service's own DNS name; single-node by default
+max_queue_size: 10000
+max_retries: 3
+drain_timeout: 60
+ports:
+  gossip: 7946
+  grpc: 50051
+  metrics: 9090
+metrics_bind: 0.0.0.0
+
+# Off by default everywhere else in the project; explicit here because Aerie has nothing to
+# talk to otherwise. Bound to all interfaces because "all interfaces" inside a container means
+# the container's own network namespace, not the host's — compose (or --publish) still decides
+# what, if anything, reaches outside it.
+api:
+  enabled: true
+  bind: 0.0.0.0:8080
+  # Empty on purpose: docker-compose.yml puts Aerie's own nginx in front of this API so the
+  # browser only ever sees Aerie's origin, matching the same-origin design in aerie/README.md.
+  # A CORS origin is only needed if a browser calls this API directly from a different origin.
+  cors_origins: []
+
+tls:
+  enabled: false
+
+# Off by default, same as bare-metal. Turn these on and mount real values before exposing this
+# past a trusted network — see SECURITY.md, which applies identically inside a container.
+auth:
+  enabled: false
+gossip:
+  encryption_key: ""
+  profile: lan
+
+fairshare:
+  enabled: true
+  half_life_hours: 24
+  max_penalty: 50
+  gpu_second_weight: 32

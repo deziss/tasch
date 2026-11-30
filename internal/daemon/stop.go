@@ -1,14 +1,12 @@
 package daemon
 
 import (
-	"bytes"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/deziss/tasch/internal/config"
@@ -46,12 +44,7 @@ func IsRunning() (int, bool) {
 	if err != nil || pid <= 0 {
 		return 0, false
 	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return pid, false
-	}
-	// Signal 0 checks for existence without delivering anything.
-	if err := proc.Signal(syscall.Signal(0)); err != nil {
+	if !processAlive(pid) {
 		return pid, false
 	}
 	return pid, true
@@ -91,19 +84,28 @@ func StopDaemon(waitSeconds int) error {
 		return fmt.Errorf("PID %d is not a tasch process; removed the stale pid file", pid)
 	}
 
+	// A machine-wide install on Windows is a service, and a service must be stopped through the
+	// service control manager: only then does the SCM run our drain and record the outcome. Trying to
+	// signal it instead would leave the SCM thinking the service is still running and restarting it
+	// under the recovery actions.
+	if stopped, err := stopServiceIfRunning(waitSeconds); stopped {
+		if err != nil {
+			return err
+		}
+		_ = os.Remove(path)
+		return nil
+	}
+
 	proc, err := os.FindProcess(pid)
 	if err != nil {
 		_ = os.Remove(path)
 		return fmt.Errorf("process %d not found: %w", pid, err)
 	}
 
-	// Send SIGTERM for graceful shutdown
-	if err := proc.Signal(syscall.SIGTERM); err != nil {
+	if err := requestGracefulStop(proc, pid); err != nil {
 		_ = os.Remove(path)
-		return fmt.Errorf("failed to stop process %d: %w", pid, err)
+		return err
 	}
-
-	fmt.Printf("Sent SIGTERM to PID %d, waiting for graceful shutdown...\n", pid)
 
 	if waitSeconds < 1 {
 		waitSeconds = 1
@@ -111,7 +113,7 @@ func StopDaemon(waitSeconds int) error {
 	fmt.Printf("Waiting up to %ds for graceful shutdown...\n", waitSeconds)
 	for i := 0; i < waitSeconds; i++ {
 		time.Sleep(1 * time.Second)
-		if err := proc.Signal(syscall.Signal(0)); err != nil {
+		if !processAlive(pid) {
 			// Process is gone
 			_ = os.Remove(path)
 			fmt.Printf("Tasch (PID %d) stopped.\n", pid)
@@ -120,26 +122,39 @@ func StopDaemon(waitSeconds int) error {
 	}
 
 	// Force kill
-	fmt.Printf("Process %d did not exit, sending SIGKILL...\n", pid)
-	if err := proc.Signal(syscall.SIGKILL); err != nil {
-		log.Printf("could not SIGKILL pid %d: %v", pid, err)
+	fmt.Printf("Process %d did not exit, stopping it forcefully...\n", pid)
+	if err := proc.Kill(); err != nil {
+		log.Printf("could not force-stop pid %d: %v", pid, err)
 	}
 	_ = os.Remove(path)
 	fmt.Printf("Tasch (PID %d) force-killed.\n", pid)
 	return nil
 }
 
-// isTaschProcess reports whether pid looks like a tasch daemon.
+// isTaschProcess is defined per platform: stop_windows.go reads the process image name, and
+// stop_other.go reads /proc/<pid>/cmdline. Both call looksLikeTaschImage to judge the name. The
+// guarantee is best-effort by platform — where the check cannot be made the stop path still works
+// rather than refusing to stop anything.
+
+// looksLikeTaschImage reports whether a process image's base name belongs to this node.
 //
-// On Linux this reads /proc/<pid>/cmdline. Where that is unavailable the check cannot be made,
-// and it returns true so the stop path still works — the guarantee is best-effort by platform.
-func isTaschProcess(pid int) bool {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil {
-		// Not Linux, or /proc is not mounted: fall back to permitting the stop.
-		return true
+// The exact name is not knowable: `make build` yields `tasch`, build.ps1 and build.sh yield
+// `tasch-windows-amd64.exe`, `tasch-linux-arm64` and so on, packagers rename the binary, and the
+// service install records whatever path it was given. Comparing against one literal therefore made
+// `tasch stop` refuse to stop a healthy node, deleting its PID file and stranding the process.
+//
+// So the rule is: the name is `tasch`, or `tasch` followed by `-`/`_` and a suffix, with any
+// extension ignored. That admits every build of this program while still rejecting an unrelated
+// process that reused the PID — which is the point of the check. `taschmonster.exe` is rejected,
+// because the separator is required.
+//
+// Both separators are trimmed by hand rather than with filepath.Base: argv0 comes from the platform
+// the node runs on, and a check like this must judge the same string identically wherever it runs.
+func looksLikeTaschImage(image string) bool {
+	if i := strings.LastIndexAny(image, `/\`); i >= 0 {
+		image = image[i+1:]
 	}
-	// cmdline is NUL-separated; the executable is the first field.
-	argv0 := string(bytes.SplitN(data, []byte{0}, 2)[0])
-	return filepath.Base(argv0) == "tasch"
+	image = strings.ToLower(image)
+	image = strings.TrimSuffix(image, filepath.Ext(image))
+	return image == "tasch" || strings.HasPrefix(image, "tasch-") || strings.HasPrefix(image, "tasch_")
 }

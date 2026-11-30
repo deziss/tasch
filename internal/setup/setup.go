@@ -10,10 +10,12 @@ import (
 	"strings"
 
 	"github.com/deziss/tasch/internal/config"
+	"github.com/deziss/tasch/internal/secret"
 	"github.com/deziss/tasch/pkg/discovery"
 	"github.com/deziss/tasch/pkg/profiler"
 	"github.com/shirou/gopsutil/v3/cpu"
 	"github.com/shirou/gopsutil/v3/mem"
+	"golang.org/x/term"
 )
 
 // RunInteractive runs the interactive setup wizard and returns the config.
@@ -66,11 +68,60 @@ func RunInteractive() (*config.Config, error) {
 	cfg.Ports.GRPC = promptInt(reader, "  gRPC port [50051]: ", 50051)
 	cfg.Ports.ZMQ = promptInt(reader, "  ZMQ port [5555]: ", 5555)
 
+	// Access token, read without echoing. Every other value here is topology and can be typed in
+	// front of anyone; a credential cannot.
+	promptToken(cfg)
+
 	// Show hardware
 	fmt.Println()
 	printHardware()
 
 	return cfg, nil
+}
+
+// promptToken offers to store the cluster's access token.
+//
+// Two things are fixed here. The value is read with echo disabled - the wizard used to read tokens
+// with ReadString, so the value appeared on screen character by character, in front of anyone at the
+// machine and in any recording of the install. And the value never lands in config.yaml: it goes to
+// the OS-protected store and the config keeps only a reference, so it stops leaking through config
+// backups, `tasch config` dumps, and pasted YAML.
+//
+// Failing to store is not fatal. A node that skipped the token still works on a cluster that does not
+// require one, and aborting setup over it would be worse than telling the operator to retry.
+func promptToken(cfg *config.Config) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		// Piped input, i.e. a provisioning script. It supplies TASCH_AUTH_TOKEN itself.
+		return
+	}
+
+	fmt.Println()
+	fmt.Println("  Access token (press Enter to skip when the cluster does not require one)")
+
+	value, err := readHidden("  Token: ")
+	if err != nil {
+		fmt.Printf("  Could not read the token: %v\n"+
+			"  Set it later with `tasch token set`.\n", err)
+
+		return
+	}
+
+	if value == "" {
+		return
+	}
+
+	name := secret.NameForAddress(cfg.GRPCAddrs())
+
+	ref, err := secret.Store(name, value)
+	if err != nil {
+		fmt.Printf("  Token not stored: %v\n"+
+			"  Set it later with `tasch token set`, or export TASCH_AUTH_TOKEN.\n", err)
+
+		return
+	}
+
+	cfg.ClientToken = ref
+	fmt.Printf("  Token stored for %s; config.yaml holds the reference %s\n", name, ref)
 }
 
 // RunNonInteractive creates a config from flags.

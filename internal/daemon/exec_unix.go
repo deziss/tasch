@@ -4,7 +4,9 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -24,7 +26,11 @@ const processGroupGrace = 10 * time.Second
 // When sb is non-nil the command is replaced by a re-execution of this binary inside new
 // namespaces, which then runs the job; see sandbox.go.
 func prepareCommand(ctx context.Context, cmdStr string, env []string, cg *jobCgroup, sb *sandbox) (*exec.Cmd, error) {
-	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
+	interpreter, err := unixInterpreter(env)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, interpreter, "-c", cmdStr)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Env = env
 
@@ -56,4 +62,43 @@ func prepareCommand(ctx context.Context, cmdStr string, env []string, cg *jobCgr
 	cmd.WaitDelay = processGroupGrace + 2*time.Second
 
 	return cmd, nil
+}
+
+// runPrepared starts a command built by prepareCommand and waits for it.
+//
+// The worker calls this instead of cmd.Run() because on Windows a job's process is deliberately
+// created suspended, so it has to be joined to its job object before anything of it runs. Keeping
+// that difference behind one function is what lets the job loop stay identical on both platforms.
+func runPrepared(cmd *exec.Cmd, cg *jobCgroup) error {
+	return cmd.Run()
+}
+
+// unixInterpreter resolves the shell for this job and checks it exists.
+//
+// bash is only used when someone asked for it, because a job that pins bash and lands on a Minimal
+// image without it should be told so rather than quietly run under sh and fail later on syntax the
+// submitter believed was available.
+func unixInterpreter(env []string) (string, error) {
+	switch resolveShell(envFromList(env)) {
+	case shellBash:
+		path, err := exec.LookPath("bash")
+		if err != nil {
+			return "", fmt.Errorf("this job asked for the %q shell but bash is not installed on "+
+				"this node: %w", shellBash, err)
+		}
+		return path, nil
+	default:
+		return shellSh, nil
+	}
+}
+
+// envFromList turns the "K=V" slice the worker builds into a lookup map.
+func envFromList(env []string) map[string]string {
+	m := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
 }

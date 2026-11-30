@@ -7,6 +7,7 @@
 package logging
 
 import (
+	"io"
 	"log"
 	"log/slog"
 	"os"
@@ -18,14 +19,37 @@ import (
 // format is "text" (default, human-readable) or "json". level is debug, info, warn, or error.
 // It also redirects the standard log package, so output from dependencies such as memberlist
 // lands in the same stream rather than bypassing the format entirely.
+// Setup installs the process-wide logger writing to stderr.
+//
+// format is "text" (default) or "json". level is debug, info, warn, or error.
+// It also redirects the standard log package, so output from dependencies such as memberlist
+// lands in the same stream rather than bypassing the format entirely.
 func Setup(format, level string) *slog.Logger {
+	return SetupTo(format, level, os.Stderr)
+}
+
+// SetupToFile installs the process-wide logger writing to path, rotating that file.
+//
+// A Windows service has no console: everything it writes to stderr is thrown away by the service
+// control manager. Without a file sink such a node starts, runs and dies with no record of ever
+// having existed, which is the worst failure mode an operator can be left with.
+func SetupToFile(format, level, path string, maxSizeMB, maxBackups int) (*slog.Logger, error) {
+	w, err := newRotatingFile(path, maxSizeMB, maxBackups)
+	if err != nil {
+		return nil, err
+	}
+	return SetupTo(format, level, w), nil
+}
+
+// SetupTo installs the process-wide logger writing to w.
+func SetupTo(format, level string, w io.Writer) *slog.Logger {
 	opts := &slog.HandlerOptions{Level: parseLevel(level)}
 
 	var handler slog.Handler
 	if strings.EqualFold(format, "json") {
-		handler = slog.NewJSONHandler(os.Stderr, opts)
+		handler = slog.NewJSONHandler(w, opts)
 	} else {
-		handler = slog.NewTextHandler(os.Stderr, opts)
+		handler = slog.NewTextHandler(w, opts)
 	}
 
 	logger := slog.New(handler)

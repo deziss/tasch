@@ -160,6 +160,12 @@ tasch jobs failed                    # Dead letter queue
 tasch cluster status                 # Which master is the leader (HA)
 tasch config validate                # Check config, warn on insecure settings
 tasch version                        # Build version, commit, toolchain
+
+tasch service install|start|stop     # Run as a Windows service or systemd unit
+tasch service status|uninstall
+tasch doctor [--json]                # Why this node can't reach its cluster
+tasch firewall show|open|close|list  # Scoped inbound rules (Windows / firewalld)
+tasch token set|status|clear         # Store the access token outside config.yaml
 ```
 
 ### Submit Flags
@@ -173,6 +179,21 @@ tasch version                        # Build version, commit, toolchain
 | `--cpus` | | 0 | CPU cores to reserve (0 = infer from the CEL expression) |
 | `--memory` | | 0 | Memory to reserve in MB (0 = infer) |
 | `--env` | `-e` | | KEY=VALUE (repeatable) |
+| `--os` | | | Pin to an OS: `linux`, `windows`, `darwin` |
+| `--arch` | | | Pin to an architecture: `amd64`, `arm64` |
+| `--platform` | | | Both at once: `windows/amd64` |
+
+`--os`, `--arch` and `--platform` are shorthand for the `ad.os` / `ad.architecture` parts of the
+expression, so a submission from a laptop reads the same as the equivalent CEL. Combining them with an
+expression that contradicts them is refused rather than silently producing a job that can never run.
+
+A requirement no node in the fleet can satisfy is rejected at submit time with what *is* available:
+
+```
+$ tasch jobs submit --os freebsd "python train.py"
+error: requirement "ad.os == \"freebsd\"" can never match: no node in the cluster satisfies it
+       os values: linux (4), windows (2), darwin (1)
+```
 
 ### Train Flags
 
@@ -196,6 +217,10 @@ tasch version                        # Build version, commit, toolchain
 | `ad.total_memory_mb` | int | `ad.total_memory_mb >= 16000` |
 | `ad.os` | string | `"linux"`, `"windows"`, `"darwin"` |
 | `ad.architecture` | string | `"amd64"`, `"arm64"` |
+| `ad.platform` | string | `"linux/amd64"` — `os` and `architecture` as one value |
+| `ad.os_family` | string | `"unix"` or `"windows"` — when a job just needs POSIX, not a specific OS |
+| `ad.os_product` | string | `"Windows Server 2022"`, `"Ubuntu"`, `"macOS"` |
+| `ad.os_is_server` | bool | true on Windows Server and similar |
 | `ad.host_type` | string | `"vm_or_baremetal"` or `"container"` |
 
 ## Config File

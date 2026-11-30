@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -47,13 +48,38 @@ type Config struct {
 	LogFormat string `yaml:"log_format"`
 	LogLevel  string `yaml:"log_level"`
 
+	// LogFile is where the daemon's log goes. A relative path is resolved against the state
+	// directory. Empty means stderr everywhere except Windows, where a service has no console and
+	// stderr is discarded, so the default is a file — see LogPath.
+	LogFile string `yaml:"log_file"`
+	// LogMaxSizeMB / LogMaxBackups bound how much disk the log may take. Rotation exists because a
+	// service runs unattended for months and an unbounded text log eventually fills the system
+	// volume, which takes down more than just Tasch.
+	LogMaxSizeMB  int `yaml:"log_max_size_mb"`
+	LogMaxBackups int `yaml:"log_max_backups"`
+
 	// MaxPIDsPerJob caps the processes a single job may create, which is the cheapest guard
 	// against a fork bomb taking a worker down. 0 uses the built-in default.
 	MaxPIDsPerJob int `yaml:"max_pids_per_job"`
 
+	// Shell is the interpreter a job's command string is handed to on this node: "auto" (the
+	// default, and the platform default for that OS), "cmd" or "powershell" on Windows, "sh" or
+	// "bash" on Unix. A job can override it for itself with the TASCH_SHELL environment variable,
+	// which is how a submitter at a Windows laptop runs a PowerShell script on a Linux worker
+	// without reconfiguring the cluster.
+	Shell string `yaml:"shell"`
+
 	// ClientToken is the token this node presents when calling the master. Set it via
 	// TASCH_AUTH_TOKEN or client_token; it is what the CLI and the worker authenticate with.
+	//
+	// It may be written in the file as a reference into the secret store ("dpapi:host"), in which case
+	// LoadConfig replaces it with the real value. clientTokenRef records that this happened, because
+	// once replaced there is no way to tell a stored token from one typed into the file - and
+	// `tasch token status` has to be able to say which, since the whole point of storing it was to get
+	// it out of config.yaml.
 	ClientToken string `yaml:"client_token"`
+
+	clientTokenRef string
 
 	// Sandbox confines what a job can see and touch on the worker.
 	Sandbox SandboxConfig `yaml:"sandbox"`
@@ -426,6 +452,10 @@ func DefaultConfig() *Config {
 		MetricsBind:  "0.0.0.0",
 		LogFormat:    "text",
 		LogLevel:     "info",
+		// Rotation only matters when logging to a file, which is the Windows default; the numbers
+		// keep a service that runs for months under 120 MB of log.
+		LogMaxSizeMB:  20,
+		LogMaxBackups: 5,
 		// 0 = unlimited, preserving prior behavior; operators should set this.
 		MaxConcurrentJobs: 0,
 		// 3 MiB, comfortably under gRPC's 4 MiB default receive limit.
@@ -470,41 +500,58 @@ func DefaultConfig() *Config {
 
 // DefaultPath returns the first existing path from:
 // 1. /etc/tasch/config.yaml (system-wide)
-// 2. ~/.tasch/config.yaml (user-local)
+// 2. %ProgramData%\tasch\config.yaml (Windows service installs)
+// 3. <state directory>/config.yaml
+// 4. ~/.tasch/config.yaml (user-local)
 func DefaultPath() string {
 	if _, err := os.Stat("/etc/tasch/config.yaml"); err == nil {
 		return "/etc/tasch/config.yaml"
 	}
-
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "config.yaml"
+	if sys := systemStateDir(); sys != "" {
+		if p := filepath.Join(sys, "config.yaml"); fileExists(p) {
+			return p
+		}
 	}
-	return filepath.Join(home, ".tasch", "config.yaml")
+	return filepath.Join(userStateDir(), "config.yaml")
 }
 
-// StorePath returns the storage path, prioritizing /var/lib/tasch if it exists.
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// StorePath returns the storage path, prioritizing the machine-wide state directory if it exists.
 func StorePath() string {
-	if info, err := os.Stat("/var/lib/tasch"); err == nil && info.IsDir() {
-		return "/var/lib/tasch/tasch.db"
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "tasch.db"
-	}
-	return filepath.Join(home, ".tasch", "tasch.db")
+	return filepath.Join(stateDir(), "tasch.db")
 }
 
-// PidPath returns the PID file path, prioritizing /run/tasch or /var/lib/tasch for system services.
+// PidPath returns the PID file path. It lives in the state directory so that a service and an
+// operator using the same install agree on which process is the node — the old home-directory
+// default put a service's PID file in LocalSystem's profile, where `tasch stop` run by an
+// administrator could never find it.
 func PidPath() string {
-	if info, err := os.Stat("/var/lib/tasch"); err == nil && info.IsDir() {
-		return "/var/lib/tasch/tasch.pid"
+	return filepath.Join(stateDir(), "tasch.pid")
+}
+
+// LogPath returns the file the daemon's log is written to, or "" when logging should stay on stderr.
+//
+// A Windows service has no console, so stderr is discarded by the SCM and the node would otherwise
+// start, run and fail entirely silently. That makes a file the default on Windows; on Linux the
+// supervisor (journald, runit, docker) already captures stderr, and duplicating the log into a file
+// there would just double the disk the daemon uses.
+func (c *Config) LogPath() string {
+	if c.LogFile != "" {
+		if filepath.IsAbs(c.LogFile) {
+			return c.LogFile
+		}
+		// Relative to the state directory, so a config shipped by the packaging works no matter what
+		// working directory the service was started in.
+		return filepath.Join(stateDir(), c.LogFile)
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "tasch.pid"
+	if runtime.GOOS == "windows" {
+		return filepath.Join(stateDir(), "logs", "tasch.log")
 	}
-	return filepath.Join(home, ".tasch", "tasch.pid")
+	return ""
 }
 
 // GRPCAddr returns the master gRPC address from config.
@@ -542,7 +589,94 @@ func LoadConfig(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
+	// Canonicalise the node name once, here, rather than at each use. Every consumer — the
+	// gossip identity, the cordon registry, the dispatch bus, the per-node resource accounting —
+	// must agree on one spelling, and a Windows host's `node_name: DESKTOP-1A2B3C` would
+	// otherwise arrive at each of them in whatever case the file happened to use.
+	cfg.NodeName = CanonicalNodeName(cfg.NodeName)
+
+	// A token may be stored as a reference into the OS-protected secret store rather than inline.
+	// Resolving it here means every consumer - the CLI, the worker, the gRPC interceptor - sees a
+	// usable token without knowing the storage exists.
+	if strings.HasPrefix(cfg.ClientToken, SecretRefPrefix) {
+		if resolveSecret == nil {
+			return nil, fmt.Errorf("config %s: client_token references a stored secret, but no secret store is configured in this binary; run `tasch token set`", path)
+		}
+		token, err := resolveSecret(cfg.ClientToken)
+		if err != nil {
+			return nil, fmt.Errorf("config %s: %w", path, err)
+		}
+		cfg.clientTokenRef = cfg.ClientToken
+		cfg.ClientToken = token
+	}
+
 	return cfg, nil
+}
+
+// SecretRefPrefix marks a config value that references a stored secret instead of containing it.
+//
+// It is declared here rather than in the package that implements the store because this package must
+// recognise it while parsing, and that package imports this one - a const is the only way to share
+// the marker without an import cycle.
+const SecretRefPrefix = "dpapi:"
+
+// resolveSecret is installed by RegisterSecretResolver.
+var resolveSecret func(ref string) (string, error)
+
+// RegisterSecretResolver teaches LoadConfig how to turn a SecretRefPrefix value into a secret.
+//
+// The secret store lives in its own package, which needs config for the state directory; wiring it
+// through a function set at startup keeps that dependency one-directional.
+func RegisterSecretResolver(fn func(ref string) (string, error)) {
+	resolveSecret = fn
+}
+
+// HasSecretRef reports whether a config's token still holds an unresolved reference, which means the
+// secret store was not reachable when the config was read.
+func (c *Config) HasSecretRef() bool {
+	return strings.HasPrefix(c.ClientToken, SecretRefPrefix)
+}
+
+// TokenStorage describes where this process got its token from, for `tasch token status`.
+func (c *Config) TokenStorage() (TokenSource, string) {
+	switch {
+	case c.HasSecretRef():
+		return TokenUnresolved, c.ClientToken
+	case c.clientTokenRef != "":
+		return TokenStore, c.clientTokenRef
+	case c.ClientToken == "":
+		return TokenNone, ""
+	default:
+		return TokenFile, ""
+	}
+}
+
+// TokenSource names where a config's token came from.
+type TokenSource int
+
+const (
+	// TokenNone: no token configured.
+	TokenNone TokenSource = iota
+	// TokenFile: plaintext in config.yaml, the form this package is trying to wean people off.
+	TokenFile
+	// TokenStore: resolved from a reference into the OS-protected secret store.
+	TokenStore
+	// TokenUnresolved: a reference that the secret store could not turn into a value.
+	TokenUnresolved
+)
+
+// String renders the source for display.
+func (s TokenSource) String() string {
+	switch s {
+	case TokenFile:
+		return "plaintext in config.yaml"
+	case TokenStore:
+		return "in the OS-protected secret store"
+	case TokenUnresolved:
+		return "an unresolved secret reference"
+	default:
+		return "not set"
+	}
 }
 
 // SaveConfig writes the config to disk, creating directories as needed.
@@ -610,6 +744,11 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxPIDsPerJob < 0 {
 		return fmt.Errorf("max_pids_per_job cannot be negative (got %d)", c.MaxPIDsPerJob)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Shell)) {
+	case "", "auto", "sh", "bash", "cmd", "powershell", "pwsh":
+	default:
+		return fmt.Errorf("shell must be one of auto, sh, bash, cmd, powershell (got %q)", c.Shell)
 	}
 
 	if c.API.Enabled {

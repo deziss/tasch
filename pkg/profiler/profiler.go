@@ -22,6 +22,18 @@ type ClassAd struct {
 	AvailableMemMB uint64 `json:"available_mem_mb"`
 	HostType       string `json:"host_type"`
 
+	// Cross-OS placement facts.
+	//
+	// A worker on every OS advertises the same five fields, so a requirement can express things
+	// like "only on a server OS" (os_is_server) or "build 26100 or newer" (os_build) without
+	// knowing which OS the node runs. os_family and os_product distinguish the product, and
+	// platform pins the GOOS/GOARCH pair a job's binary must match.
+	OSFamily   string `json:"os_family"`
+	OSProduct  string `json:"os_product"`
+	OSBuild    string `json:"os_build"`
+	OSIsServer bool   `json:"os_is_server"`
+	Platform   string `json:"platform"`
+
 	// GPU fields
 	GPUCount    int      `json:"gpu_count"`
 	GPUVendor   string   `json:"gpu_vendor"` // "nvidia", "amd", "intel", "apple", "qualcomm", or ""
@@ -77,6 +89,7 @@ func GenerateClassAd() (string, error) {
 
 	gpu, gpuVendor := DetectGPUDetail()
 	gpuCount, gpuModels, gpuMemory, gpuVersion := gpu.Count(), gpu.Models, gpu.MemoryMB, gpu.Version
+	osDetails := detectOSDetails()
 
 	ad := ClassAd{
 		Timestamp:      time.Now().Unix(),
@@ -87,6 +100,11 @@ func GenerateClassAd() (string, error) {
 		TotalMemoryMB:  v.Total / 1024 / 1024,
 		AvailableMemMB: v.Available / 1024 / 1024,
 		HostType:       detectHostType(),
+		OSFamily:       osDetails.family,
+		OSProduct:      osDetails.product,
+		OSBuild:        osDetails.build,
+		OSIsServer:     osDetails.isServer,
+		Platform:       goOSPlatform(),
 		GPUCount:       gpuCount,
 		GPUVendor:      gpuVendor,
 		GPUModels:      gpuModels,
@@ -113,13 +131,19 @@ func GenerateClassAd() (string, error) {
 
 // fitClassAd serializes ad, shrinking it if necessary so the result stays within limit.
 //
-// The reduction ladder drops the least load-bearing content first. Every field named in the
-// documented CEL surface (gpu_count, gpu_vendor, gpu_memory_mb, cuda_version, rocm_version,
-// cpu_cores, total_memory_mb, os, architecture, host_type) survives every step, so shrinking
-// never changes whether a job matches a node. Only the descriptive extras — cpu_model and
-// gpu_models, neither of which is addressable from CEL — are sacrificed, and repeated GPU
-// entries collapse to their distinct values, which leaves index 0 intact for the documented
+// The reduction ladder drops the least load-bearing content first. Every placement field named
+// in the documented CEL surface (gpu_count, gpu_vendor, gpu_memory_mb, cuda_version,
+// rocm_version, cpu_cores, total_memory_mb, os, architecture, host_type, os_family,
+// os_product, os_build, os_is_server, platform) survives every step, so shrinking never changes
+// whether a job matches a node. Only the descriptive extras — cpu_model and gpu_models, neither
+// of which is addressable from CEL — are sacrificed, and repeated GPU entries collapse to their
+// distinct values, which leaves index 0 intact for the documented
 // `ad.gpu_memory_mb[0] >= N` idiom on the homogeneous nodes that idiom is written for.
+//
+// The very last step drops os_build and os_product before giving up: they are the two placement
+// fields whose content is version-specific prose rather than a boolean or a family, and a node
+// that reports "some Windows" and "a server" at all still matches more requirements correctly
+// than one whose ad would have been rejected entirely.
 func fitClassAd(ad ClassAd, limit int) ([]byte, error) {
 	steps := []func(*ClassAd){
 		func(a *ClassAd) {},                                             // as detected
@@ -128,6 +152,7 @@ func fitClassAd(ad ClassAd, limit int) ([]byte, error) {
 		func(a *ClassAd) { a.GPUModels = nil },                          // drop GPU models
 		func(a *ClassAd) { a.GPUMemoryMB = distinctInts(a.GPUMemoryMB) },
 		func(a *ClassAd) { a.GPUMemoryMB = nil },
+		func(a *ClassAd) { a.OSBuild, a.OSProduct = "", "" }, // last resort: drop version-specific prose
 	}
 
 	var b []byte

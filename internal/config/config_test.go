@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -190,6 +191,15 @@ func TestApplyEnvOverridesReportsBadValues(t *testing.T) {
 }
 
 func TestSaveConfigIsNotWorldReadable(t *testing.T) {
+	// Windows has no Unix permission bits: os.WriteFile's mode only decides whether the file
+	// comes out read-only, and the real restriction is the NTFS ACL inherited from the parent
+	// directory. Asserting the mode here would test the platform rather than SaveConfig, so the
+	// check is Unix-only; the Windows equivalent is that the config lives under %ProgramData%
+	// or the account's own profile, which are already ACL'd to their owners.
+	if runtime.GOOS == "windows" {
+		t.Skip("permission bits are not a Windows concept; access is controlled by ACLs")
+	}
+
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := SaveConfig(path, DefaultConfig()); err != nil {
 		t.Fatalf("SaveConfig: %v", err)

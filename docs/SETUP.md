@@ -4,7 +4,7 @@
 
 - **OS:** Linux, macOS, or Windows (native — no WSL required)
 - **Arch:** amd64 or arm64 (32-bit not supported)
-- **Go:** 1.25+ (only for building from source)
+- **Go:** 1.26+ (only for building from source)
 - **GPU (optional):**
   - NVIDIA — `nvidia-smi` in PATH
   - AMD — `rocm-smi` in PATH
@@ -141,6 +141,70 @@ sudo cp packaging/tasch.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now tasch
 ```
+
+### Windows service
+
+A node started from a terminal stops when that terminal closes, which on a server reached over RDP
+means it stops when the session ends. Install it as a service instead:
+
+```powershell
+tasch service install     # from an elevated prompt
+tasch service start
+tasch service status
+tasch service stop
+tasch service uninstall
+```
+
+`install` registers the service as delayed auto-start, sets a recovery action so a crash restarts it,
+and sets the stop timeout to the configured `drain_timeout` plus 30 seconds so a drain is never cut
+short by the service control manager. It runs as LocalSystem, which is what lets it create job
+objects for every job and survive logoff.
+
+`status` works from an unelevated prompt: it opens the service control manager with the least access
+needed to read state, so an operator can check a node without being an administrator. `install`,
+`start`, `stop` and `uninstall` do require elevation and say so rather than failing with a bare
+"Access is denied".
+
+State lives in `%ProgramData%\tasch` when running as a service and in `%USERPROFILE%\.tasch` for an
+ordinary run. Set `TASCH_DATA_DIR` to override both.
+
+### Firewall
+
+Gossip and gRPC need inbound rules. `tasch firewall` prints and manages them, scoped to the cluster's
+subnet rather than to any source:
+
+```powershell
+tasch firewall show                     # print the commands, change nothing
+tasch firewall open                     # apply them (elevated)
+tasch firewall open --subnet 10.0.0.0/24
+tasch firewall list                     # what is currently installed
+tasch firewall close                    # remove Tasch's rules
+```
+
+Rules never touch the Public firewall profile, and an unscoped rule is refused unless `--allow-any` is
+passed explicitly. That is deliberate: gossip is unauthenticated unless `gossip.encryption_key` is set
+and the gRPC port runs arbitrary commands with authentication off, so a rule open to the internet
+turns a scheduler into an entry point.
+
+On Linux the same command produces `firewall-cmd` rich rules. Hosts using raw nftables or iptables get
+the equivalent commands printed rather than applied, because editing those rule sets from a tool is a
+good way to destroy an operator's own rules.
+
+### Diagnosing a node that will not join
+
+```powershell
+tasch doctor
+tasch doctor --json          # for a deployment script
+```
+
+Checks hostname resolution, the master's gRPC port, the gossip port, TLS, and this machine's time
+synchronisation, in that order, and exits non-zero with a distinct code per cause: `1` configuration,
+`2` port blocked, `3` DNS, `4` gossip/UDP, `5` TLS. Each failure names the machine to fix and the
+command to run there, which matters in a mixed fleet because the fault is usually on the *master*.
+
+The time check is not decoration. A Windows box reporting `Local CMOS Clock` is not synchronised to
+anything, and clock skew breaks TLS certificate validation and Raft leader election - so a cross-OS
+cluster with one unsynchronised Windows node fails in ways that look like a networking bug.
 
 ## Network Ports
 

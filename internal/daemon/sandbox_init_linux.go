@@ -564,6 +564,24 @@ func bringLoopbackUp() error {
 	return nil
 }
 
+// sandboxShellPath resolves the interpreter the job pinned, as seen from inside the sandbox.
+//
+// The resolution happens here rather than in the worker because the rootfs the job runs in is not
+// the host's: under pivot_root a path the worker saw on the host may simply not exist, since only
+// the configured read-only mounts were carried in. Falling back to /bin/sh in that case is
+// deliberate - refusing to start at all would fail the job with an isolation error, which is a
+// misleading diagnosis for what is really "this image has no bash".
+func sandboxShellPath(spec *sandboxSpec) string {
+	const fallback = "/bin/sh"
+	if spec.Shell == "" || spec.Shell == fallback {
+		return fallback
+	}
+	if _, err := os.Stat(spec.Shell); err != nil {
+		return fallback
+	}
+	return spec.Shell
+}
+
 // superviseJob starts the job and acts as init for its namespace: it forwards termination
 // signals, reaps every orphan the job leaves behind, and reports the job's own exit status.
 //
@@ -581,7 +599,8 @@ func superviseJob(spec *sandboxSpec) (int, error) {
 		// Its own process group, so forwarding a signal to the job cannot loop back to init.
 		Sys: &syscall.SysProcAttr{Setpgid: true},
 	}
-	pid, err := syscall.ForkExec("/bin/sh", []string{"sh", "-c", spec.Command}, attr)
+	shell := sandboxShellPath(spec)
+	pid, err := syscall.ForkExec(shell, []string{filepath.Base(shell), "-c", spec.Command}, attr)
 	if err != nil {
 		return 0, fmt.Errorf("start job inside sandbox: %w", err)
 	}

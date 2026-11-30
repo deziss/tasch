@@ -10,11 +10,88 @@ permissions:
   contents: read
 
 env:
-  # Must stay at or above the toolchain pinned in go.mod: earlier patch releases carry
-  # known standard-library vulnerabilities that govulncheck reports against this code.
-  GO_VERSION: "1.25.13"
+  # The `go` directive in go.mod is the floor some dependencies impose (google.golang.org/grpc,
+  # golang.org/x/net and prometheus/common all declare go 1.26.0), so an older minor cannot build
+  # this module at all. Keep this at the newest patch release of that minor: older patches carry
+  # known standard-library vulnerabilities that govulncheck reports against this code. Building
+  # with the *floor* minor rather than the newest one also catches accidental use of newer APIs
+  # that the `go 1.26.0` directive would reject in a user's build.
+  GO_VERSION: "1.26.11"
 
 jobs:
+  # The Windows-specific code is where this project's behaviour diverges most from its Linux host:
+  # service lifecycle against the real SCM, Job Object confinement, DPAPI, path and process handling.
+  # None of it can be exercised on Linux, so before this job those paths were verified only by
+  # compiling, and a compiled-but-wrong Windows path still shipped.
+  test-windows:
+    name: Test on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A Windows runner checks out with CRLF by default, which makes gofmt report every file as
+          # unformatted and fails the job for a reason that has nothing to do with the change.
+          core.autocrlf: input
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: false
+
+      - name: Check formatting
+        # gofmt is byte-for-byte the same check as the Linux job's. Kept here because a contributor
+        # working only on Windows has no `make fmt-check` to run.
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - run: go vet ./...
+
+      # The Job Object, exec and DPAPI tests need a real Windows kernel and user profile, which is
+      # exactly what this runner provides and no cross-compile can substitute.
+      - name: Test
+        run: go test ./... -coverprofile=coverage-windows.out -covermode=atomic
+
+      # The race detector on Windows needs cgo and an MSVC toolchain. It runs here because the
+      # runner has one; if the toolchain ever goes missing this step would fail for an environmental
+      # reason, so it is explicit rather than folded into the step above.
+      - name: Test with race detector
+        run: go test ./... -race
+
+      - name: Smoke the binary end to end
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -trimpath -o tasch.exe ./cmd/tasch
+          ./tasch.exe version
+          ./tasch.exe config validate --config configs/config.default.yaml
+          # The service subcommands must answer cleanly when run unelevated with nothing installed,
+          # which is the state of a fresh checkout and of any operator who has not installed yet. It
+          # exits 1 because there is genuinely no service, so the exit code is not what is asserted -
+          # the message is, since "cannot reach the SCM" instead of "not installed" would mean the
+          # least-privilege SCM access broke.
+          out=$(./tasch.exe service status || true)
+          echo "$out"
+          echo "$out" | grep -qi 'not installed' || { echo "::error::unexpected service status output"; exit 1; }
+          # doctor must fail for an unreachable master; a doctor that reports success there is worse
+          # than no doctor, because a deployment script would proceed on a node that cannot join.
+          if ./tasch.exe doctor --master 127.0.0.1:1 --skip-time; then
+            echo "::error::doctor reported success against an unreachable master"
+            exit 1
+          fi
+          echo "smoke checks passed"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-windows
+          path: coverage-windows.out
+
   verify:
     name: Vet, lint and test
     runs-on: ubuntu-latest

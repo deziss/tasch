@@ -51,6 +51,7 @@ func newDispatchBus() *dispatchBus {
 // than once.
 func (b *dispatchBus) Subscribe(nodeName string) (<-chan *pb.DispatchMessage, func()) {
 	sub := &subscription{ch: make(chan *pb.DispatchMessage, dispatchQueueDepth)}
+	nodeName = canonicalNode(nodeName)
 
 	b.mu.Lock()
 	subs, ok := b.nodes[nodeName]
@@ -81,6 +82,7 @@ func (b *dispatchBus) Subscribe(nodeName string) (<-chan *pb.DispatchMessage, fu
 // and which silently dropped anything published while a subscriber was reconnecting — this
 // tells the caller when a dispatch went nowhere.
 func (b *dispatchBus) Send(nodeName string, msg *pb.DispatchMessage) error {
+	nodeName = canonicalNode(nodeName)
 	b.mu.RLock()
 	subs := make([]*subscription, 0, len(b.nodes[nodeName]))
 	for sub := range b.nodes[nodeName] {
@@ -111,7 +113,7 @@ func (b *dispatchBus) Send(nodeName string, msg *pb.DispatchMessage) error {
 func (b *dispatchBus) IsConnected(nodeName string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return len(b.nodes[nodeName]) > 0
+	return len(b.nodes[canonicalNode(nodeName)]) > 0
 }
 
 // ConnectedNodes returns the node names with at least one live stream.

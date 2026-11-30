@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 )
@@ -570,12 +571,18 @@ func (gs *GlobalScheduler) RunningJobs() []*Job {
 }
 
 // RunningJobsOnNode returns all RUNNING jobs assigned to a specific worker node.
+//
+// The comparison ignores case. A job's worker_node is whatever the master called the node when it
+// dispatched — a gossip name derived from the host's own hostname — while the caller today is
+// almost always an operator who cordoned or drained the node by typing its name. On a mixed-OS
+// cluster those two spellings differ (Windows reports an upper-case NETBIOS name), and an exact
+// comparison made drain report "0 jobs cancelled" for a node that was in fact busy.
 func (gs *GlobalScheduler) RunningJobsOnNode(nodeName string) []*Job {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 	var result []*Job
 	for _, job := range gs.jobs {
-		if job.State == StateRunning && job.WorkerNode == nodeName {
+		if job.State == StateRunning && strings.EqualFold(job.WorkerNode, nodeName) {
 			result = append(result, job.Copy())
 		}
 	}

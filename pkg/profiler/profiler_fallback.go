@@ -2,6 +2,17 @@
 
 package profiler
 
+import "runtime"
+
+// detectOSDetails fills the cross-OS placement fields on an OS without a dedicated detector.
+//
+// The family is the runtime's own name, and the build is the runtime version: there is no
+// better version source for an unsupported OS, and reporting the Go version is at least
+// honest about what is actually running.
+func detectOSDetails() osDetails {
+	return osDetails{family: runtime.GOOS, product: runtime.GOOS, build: runtime.Version()}
+}
+
 // DetectGPUs is a stub for unsupported operating systems to ensure compilation succeeds.
 // DetectGPUDetail reports the accelerators on this node, and which vendor supplied them.
 //

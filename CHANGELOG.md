@@ -2,12 +2,73 @@
 
 ## [Unreleased]
 
+Mostly Windows and cross-OS work. A Windows node used to run only as a foreground process with
+plaintext credentials, no inbound firewall rules, and no way to tell why it had not joined. It is now
+a first-class member of a mixed fleet.
+
 ### Added
+
+- **Windows service.** `tasch service install|start|stop|status|uninstall` registers the node with
+  the service control manager: delayed auto-start, recovery actions on crash, and a preshutdown
+  timeout derived from `drain_timeout` so a reboot drains instead of killing jobs at 30 seconds.
+  Handles Stop, Shutdown *and* PreShutdown. `status` opens the SCM with least privilege, so it works
+  from an unelevated prompt; the mutating verbs say plainly that they need elevation instead of
+  failing with a bare "Access is denied".
+- **Job Object confinement.** Jobs run inside a Windows job object with memory and process-count
+  ceilings and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so a cancelled job's whole process tree dies
+  including grandchildren that detached. Child processes are created suspended, assigned to the
+  object, then resumed, because a process can escape a job object in the window between being born
+  and being assigned. There is no OOM killer on Windows, and the worker now says so at startup
+  instead of leaving an operator to compare behaviour across a mixed cluster and guess.
+- **`tasch doctor`** checks DNS, the master's gRPC port, gossip UDP, TLS and time synchronisation in
+  that order, exits non-zero with a distinct code per cause, and names the machine to fix — which
+  in a cross-OS cluster is usually the master, not the node reporting the problem. `--json` for
+  deployment scripts.
+- **`tasch firewall show|open|close|list`** plans and applies inbound rules scoped to the cluster's
+  subnet. Unscoped rules are refused without `--allow-any`, and the Public profile is never touched.
+  Windows uses `New-NetFirewallRule`; Linux emits `firewall-cmd` rich rules; raw nftables/iptables
+  hosts get the equivalent commands printed rather than have their rule sets edited underneath them.
+- **`tasch token set|status|clear`.** The access token no longer has to live in `config.yaml`. It
+  moves to the state directory, protected by DPAPI on Windows, and the config keeps only a
+  reference. The setup wizard now reads the token without echoing it — it previously printed every
+  character to the console, and into any recording of the install.
+- **Placement by OS and architecture.** `tasch jobs submit --os windows --arch amd64`, or
+  `--platform windows/amd64`, alongside the existing CEL. New node attributes: `ad.platform`,
+  `ad.os_family`, `ad.os_product`, `ad.os_build`, `ad.os_is_server`. `tasch nodes --groupby os`
+  (or `arch`, `platform`, `os_family`, `os_product`, `os_is_server`) summarises the fleet.
+- **Unsatisfiable requirements are rejected at submit time** with what the cluster actually has:
+  `ad.os == "freebsd"` used to compile, submit, and then sit in the queue forever while the operator
+  waited for a node that would never appear.
+- **Per-OS state and log paths**: `%ProgramData%\tasch` for a service, `~/.tasch` otherwise, overridable
+  with `TASCH_DATA_DIR`; size-bounded log rotation.
+- **`build.ps1`** cross-compiles with the same flags as `build.sh`, and CI gained a Windows job that
+  runs the real test suite — the Job Object, exec and DPAPI tests had never run in CI before.
+
 - Docker: a `Dockerfile` (multi-stage, `make build`'s own flags reused so the image and the
   bare-metal binary cannot drift) and `configs/config.docker.yaml`, a container-oriented default
   with the HTTP API enabled. Composed with Aerie's own Docker support via `aerie/docker-compose.yml`.
   Per-job `--cpus`/`--memory` enforcement still needs the systemd unit — a plain container has
   no cgroup delegation to give a job's children — see the Dockerfile's own note and SECURITY.md.
+
+### Changed
+
+- **Go 1.26 is now required.** `google.golang.org/grpc` v1.85.0, `golang.org/x/net` and
+  `prometheus/common` all declare `go 1.26.0`, so the module cannot be built by an older
+  toolchain. CI installs the newest patch release of that minor rather than a fixed older one,
+  which is how the previous pin drifted behind `go.mod` without anything noticing.
+- Dependencies updated: gRPC v1.85.0, cel-go v0.31.0, gopsutil v3.24.5, memberlist v0.7.0,
+  bbolt v1.5.0, `x/sys` v0.50.0, protobuf v1.36.12, cobra v1.10.2,
+  `prometheus/client_golang` v1.25.0, connect v1.21.1. `x/term` became a direct dependency for
+  the non-echoing token prompt.
+
+### Fixed
+
+- **`tasch stop` refused to stop a renamed binary.** The safety check that stops the PID file's
+  process from signalling something unrelated compared the image name against exactly `tasch` /
+  `tasch.exe`. `build.ps1` and `build.sh` ship `tasch-windows-amd64.exe` and friends, and packagers
+  rename the binary, so `tasch stop` on a healthy node reported a "stale pid file", deleted it, and
+  stranded the process running. The name now matches `tasch` or `tasch` with a `-`/`_` suffix (any
+  extension), which still rejects an unrelated process that reused the PID.
 
 ## [v0.9.0] — 2026-09-08
 

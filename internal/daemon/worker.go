@@ -148,7 +148,14 @@ func reportWithRetry(ctx context.Context, resolve leaderResolver, req *pb.Report
 
 // StartWorker initializes and runs a worker agent.
 func StartWorker(cfg *config.Config) (cancel func(), err error) {
-	nodeName := cfg.NodeName
+	// Canonical again rather than trusting the file: a worker started with an older binary, or
+	// with a config written by hand, must still present the same identity the master already
+	// knows it by. The name is the gossip ID, the dispatch subscription and the cordon key
+	// simultaneously, so one stray capital turns a worker into a different machine.
+	nodeName := config.CanonicalNodeName(cfg.NodeName)
+	if nodeName == "" {
+		nodeName = config.DefaultNodeName()
+	}
 	masterHost := cfg.MasterAddr
 
 	ad, err := profiler.GenerateClassAd()
@@ -277,8 +284,14 @@ func StartWorker(cfg *config.Config) (cancel func(), err error) {
 
 	slog.Info("worker joined cluster", "node", nodeName, "master", masterHost)
 
+	// Adopt this node's shell default before any job can be dispatched.
+	setWorkerShell(cfg.Shell)
+
 	if cgroupsSupported() {
-		slog.Info("job resource limits are enforced via cgroup v2")
+		slog.Info("job resource limits are enforced", "mechanism", limitMechanism())
+		if caveat := limitsCaveat(); caveat != "" {
+			slog.Warn("resource limits differ from Linux here", "detail", caveat)
+		}
 	} else {
 		slog.Warn("job resource limits cannot be enforced; jobs may use the whole machine",
 			"reason", cgroupUnavailableReason())
@@ -423,6 +436,11 @@ func StartWorker(cfg *config.Config) (cancel func(), err error) {
 					cg, cgErr := newJobCgroup(p.JobId, int(p.CpusRequired), int(p.MemoryRequiredMb), cfg.MaxPIDsPerJob)
 					if cgErr != nil {
 						logging.Job(p.JobId).Warn("running without resource limits", "error", cgErr)
+					} else {
+						// What was actually applied, not what was asked for: a CPU reservation
+						// becomes a percentage here, and a refused limit is recorded rather than
+						// silently dropped.
+						logging.Job(p.JobId).Debug("job confined", "limits", cg.limitsDescription())
 					}
 					defer func() { _ = cg.Close() }()
 
@@ -434,7 +452,10 @@ func StartWorker(cfg *config.Config) (cancel func(), err error) {
 					cmd.Stdout = stdout
 					cmd.Stderr = stderr
 
-					execErr := cmd.Run()
+					// Not cmd.Run(): on Windows the process is created suspended so it can be joined
+					// to its job object before any of it executes, so it has to be started through
+					// the confined path. On Unix this is just Run.
+					execErr := runPrepared(cmd, cg)
 					endTime := time.Now()
 
 					if stdout.Len() > 0 {

@@ -125,6 +125,11 @@ func (cb *circuitBreaker) RecordFailure(node string, jobID string) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 
+	// Canonicalised like every other per-node map: the breaker counts failures reported by a
+	// worker whose name arrives one way and checks them against the gossip name, and counting
+	// them under two keys means a node that fails everything is never blocked.
+	node = canonicalNode(node)
+
 	// If this is the same job that failed previously on this node, do not increment failures
 	if cb.lastFailedJob[node] == jobID {
 		return
@@ -142,6 +147,7 @@ func (cb *circuitBreaker) RecordFailure(node string, jobID string) {
 func (cb *circuitBreaker) RecordSuccess(node string) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
+	node = canonicalNode(node)
 	delete(cb.failures, node)
 	delete(cb.blocked, node)
 	delete(cb.lastFailedJob, node)
@@ -150,6 +156,7 @@ func (cb *circuitBreaker) RecordSuccess(node string) {
 func (cb *circuitBreaker) IsBlocked(node string) bool {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
+	node = canonicalNode(node)
 	until, ok := cb.blocked[node]
 	if !ok {
 		return false
@@ -231,7 +238,12 @@ func newGPUTracker() *gpuTracker {
 }
 
 // nodeLocked returns the node's state, creating it if absent. Caller must hold gt.mu.
+//
+// Keyed by canonicalNode: this map is what stops two jobs being given the same GPU, so a node
+// reaching it under two spellings would be two nodes as far as the accounting is concerned and
+// both would be booked against the same hardware.
 func (gt *gpuTracker) nodeLocked(node string) *nodeState {
+	node = canonicalNode(node)
 	ns, ok := gt.nodes[node]
 	if !ok {
 		ns = &nodeState{devices: make(map[int]string)}
@@ -263,7 +275,7 @@ func (gt *gpuTracker) Allocate(node, jobID string, gpus, cpus, memMB, totalGPUs 
 	}
 	if len(devices) < gpus {
 		if ns.cpus == 0 && ns.memMB == 0 && len(ns.devices) == 0 {
-			delete(gt.nodes, node)
+			delete(gt.nodes, canonicalNode(node))
 		}
 		return nil, false
 	}
@@ -274,7 +286,9 @@ func (gt *gpuTracker) Allocate(node, jobID string, gpus, cpus, memMB, totalGPUs 
 	ns.cpus += cpus
 	ns.memMB += memMB
 
-	gt.byJob[jobID] = &allocation{node: node, devices: devices, cpus: cpus, memMB: memMB}
+	// alloc.node is stored canonical so Release finds the same nodeState this allocation went
+	// into, whatever spelling the caller used.
+	gt.byJob[jobID] = &allocation{node: canonicalNode(node), devices: devices, cpus: cpus, memMB: memMB}
 	return append([]int(nil), devices...), true
 }
 
@@ -290,7 +304,7 @@ func (gt *gpuTracker) Release(jobID string) {
 	}
 	delete(gt.byJob, jobID)
 
-	ns, ok := gt.nodes[alloc.node]
+	ns, ok := gt.nodes[canonicalNode(alloc.node)]
 	if !ok {
 		return
 	}
@@ -382,7 +396,7 @@ func (gt *gpuTracker) DevicesFor(jobID string) []int {
 func (gt *gpuTracker) AvailableGPUs(node string, total int) int {
 	gt.mu.Lock()
 	defer gt.mu.Unlock()
-	if ns, ok := gt.nodes[node]; ok {
+	if ns, ok := gt.nodes[canonicalNode(node)]; ok {
 		return total - len(ns.devices)
 	}
 	return total
@@ -391,7 +405,7 @@ func (gt *gpuTracker) AvailableGPUs(node string, total int) int {
 func (gt *gpuTracker) AvailableCPUs(node string, total int) int {
 	gt.mu.Lock()
 	defer gt.mu.Unlock()
-	if ns, ok := gt.nodes[node]; ok {
+	if ns, ok := gt.nodes[canonicalNode(node)]; ok {
 		return total - ns.cpus
 	}
 	return total
@@ -400,7 +414,7 @@ func (gt *gpuTracker) AvailableCPUs(node string, total int) int {
 func (gt *gpuTracker) AvailableMemory(node string, total int) int {
 	gt.mu.Lock()
 	defer gt.mu.Unlock()
-	if ns, ok := gt.nodes[node]; ok {
+	if ns, ok := gt.nodes[canonicalNode(node)]; ok {
 		return total - ns.memMB
 	}
 	return total
@@ -456,15 +470,20 @@ func (s *schedulerServer) WorkerStatus(ctx context.Context, req *pb.WorkerStatus
 		if len(member.Meta) == 0 {
 			continue
 		}
-		nodes[member.Name] = string(member.Meta)
+		// Canonical at the boundary. A worker built from an older binary, or from a config
+		// written before names were normalised, still advertises its raw hostname — which on
+		// Windows is upper case. Reporting that spelling to `tasch nodes` while cordons and the
+		// resource tracker are keyed by the canonical one makes the list and the truth disagree.
+		name := canonicalNode(member.Name)
+		nodes[name] = string(member.Meta)
 		// Report why a node is or is not taking work, so an idle cluster with a full queue is
 		// diagnosable without reading the master's logs.
-		states[member.Name] = &pb.NodeSchedulingState{
-			Cordoned:      s.cordons.IsCordoned(member.Name),
-			CordonReason:  s.cordons.Reason(member.Name),
-			CircuitBroken: s.cb.IsBlocked(member.Name),
-			RunningJobs:   int32(len(s.queue.RunningJobsOnNode(member.Name))),
-			GpusAllocated: int32(usage[member.Name]),
+		states[name] = &pb.NodeSchedulingState{
+			Cordoned:      s.cordons.IsCordoned(name),
+			CordonReason:  s.cordons.Reason(name),
+			CircuitBroken: s.cb.IsBlocked(name),
+			RunningJobs:   int32(len(s.queue.RunningJobsOnNode(name))),
+			GpusAllocated: int32(usage[name]),
 		}
 	}
 	return &pb.WorkerStatusResponse{WorkerNodes: nodes, NodeState: states}, nil
@@ -580,6 +599,79 @@ func resourceRequest(celRequirement string, explicitCPUs, explicitMemMB int) (cp
 	return cpus, memMB
 }
 
+// checkSatisfiable rejects a requirement that provably cannot be met by this cluster.
+//
+// The distinction that matters is between "no node has this *value*" and "no node has reported this
+// *attribute yet*". A worker running an older build advertises fewer fields, and a cluster where the
+// only Windows box is briefly rebooting must not have Windows jobs rejected outright - so a
+// requirement constraining an attribute nothing advertises is accepted, while one constraining a
+// known attribute with an impossible value is refused with the values that do exist.
+func (s *schedulerServer) checkSatisfiable(requirement string) error {
+	ads := s.workerAdvertisements()
+	if len(ads) == 0 {
+		// Nothing to check against: no workers have joined yet.
+		return nil
+	}
+
+	if !someNodeReportsAll(ads, matchmaker.ReferencedAttributes(requirement)) {
+		// Some referenced attribute has not been reported by any single node yet (an old worker
+		// build, or the only node of that kind is rebooting). Refusing here would reject a valid
+		// submission for a reason the operator cannot see.
+		return nil
+	}
+
+	if err := s.eval.Satisfiable(requirement, ads); err != nil {
+		var unsat *matchmaker.UnsatisfiableError
+		if errors.As(err, &unsat) {
+			return status.Error(codes.FailedPrecondition, unsat.Error())
+		}
+		return status.Errorf(codes.InvalidArgument, "invalid cel_requirement: %v", err)
+	}
+	return nil
+}
+
+// workerAdvertisements returns the ClassAd JSON of every node currently gossiping, including cordoned
+// ones: a cordoned node still tells us what this cluster is made of, and a job that would match it
+// once it is uncordoned is not unsatisfiable.
+func (s *schedulerServer) workerAdvertisements() []string {
+	if s.disc == nil {
+		return nil
+	}
+	members := s.disc.Members()
+	ads := make([]string, 0, len(members))
+	for _, m := range members {
+		if len(m.Meta) > 0 {
+			ads = append(ads, string(m.Meta))
+		}
+	}
+	return ads
+}
+
+// someNodeReportsAll reports whether at least one advertisement carries every attribute, meaning the
+// fleet is reporting the fields the requirement constrains and it is safe to judge it.
+func someNodeReportsAll(ads []string, attrs []string) bool {
+	if len(attrs) == 0 {
+		return true
+	}
+	for _, ad := range ads {
+		var m map[string]interface{}
+		if err := json.Unmarshal([]byte(ad), &m); err != nil {
+			continue
+		}
+		complete := true
+		for _, attr := range attrs {
+			if _, ok := m[attr]; !ok {
+				complete = false
+				break
+			}
+		}
+		if complete {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *schedulerServer) SubmitJob(ctx context.Context, req *pb.SubmitJobRequest) (*pb.SubmitJobResponse, error) {
 	if s.draining.Load() {
 		return nil, status.Error(codes.Unavailable, "master is draining, not accepting new jobs")
@@ -590,6 +682,11 @@ func (s *schedulerServer) SubmitJob(ctx context.Context, req *pb.SubmitJobReques
 	// QUEUED with no error, no log line, and no way for the submitter to find out why.
 	if err := s.eval.Validate(req.CelRequirement); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid cel_requirement: %v", err)
+	}
+	// Compiling is not the same as being satisfiable: `ad.os == "freebsd"` compiles and matches
+	// nothing, which in a mixed-OS cluster is a mistake worth reporting at submit time.
+	if err := s.checkSatisfiable(req.CelRequirement); err != nil {
+		return nil, err
 	}
 
 	jobID := newJobID()
@@ -772,6 +869,9 @@ func (s *schedulerServer) SubmitDistributedJob(ctx context.Context, req *pb.Subm
 
 	if err := s.eval.Validate(req.CelRequirement); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid cel_requirement: %v", err)
+	}
+	if err := s.checkSatisfiable(req.CelRequirement); err != nil {
+		return nil, err
 	}
 	// A group of zero ranks registers a gang that can never be satisfied and never fails: it
 	// occupies a slot in the pending-group list for the whole gang timeout and reports nothing.
@@ -1440,7 +1540,7 @@ func (s *schedulerServer) AcknowledgeStart(ctx context.Context, req *pb.Acknowle
 // handed every job's command and environment variables — API tokens included — to anything
 // that could connect to it.
 func (s *schedulerServer) WatchDispatch(req *pb.WatchDispatchRequest, stream pb.SchedulerService_WatchDispatchServer) error {
-	nodeName := req.NodeName
+	nodeName := canonicalNode(req.NodeName)
 	if nodeName == "" {
 		return status.Error(codes.InvalidArgument, "node_name is required")
 	}
@@ -1847,7 +1947,9 @@ func dispatchTopJob(srv *schedulerServer, members []*memberlist.Node, adm *admis
 			continue
 		}
 		if match, evalErr := srv.eval.Match(topJob.Requirement, string(member.Meta)); evalErr == nil && match {
-			selectedNode = member.Name
+			// Canonical, because the name returned here is used to address the worker on the
+			// dispatch bus and to key the resource tracker, both of which are keyed canonically.
+			selectedNode = canonicalNode(member.Name)
 			break
 		}
 	}
@@ -1873,7 +1975,7 @@ func backfillOntoIdleNodes(srv *schedulerServer, members []*memberlist.Node, adm
 			continue
 		}
 		memberMeta := string(member.Meta)
-		memberName := member.Name
+		memberName := canonicalNode(member.Name)
 		// Pick a candidate read-only, then replicate the dispatch of that specific job.
 		candidate := srv.queue.FindQueued(func(j *scheduler.Job) bool {
 			if j.GroupID != "" {
@@ -1915,7 +2017,11 @@ func canDispatchResources(srv *schedulerServer, member *memberlist.Node, job *sc
 	// Reservations, which also cover the window *before* one opens: a job that could still be
 	// running when a maintenance window starts must not be placed on that node now. That is what
 	// drains the node in time without anyone having to cordon it early and waste the interval.
-	if ok, _ := srv.reservations.Admits(member.Name, job.User, job.Account,
+	//
+	// Checked against the canonical name: a reservation's node list is typed by an operator while
+	// member.Name is what the node advertised, and on a Windows worker those differ in case.
+	memberNode := canonicalNode(member.Name)
+	if ok, _ := srv.reservations.Admits(memberNode, job.User, job.Account,
 		job.WalltimeSeconds, time.Now()); !ok {
 		return false
 	}
@@ -1925,7 +2031,7 @@ func canDispatchResources(srv *schedulerServer, member *memberlist.Node, job *sc
 		if err := json.Unmarshal(member.Meta, &ad); err != nil {
 			// A node advertising unparseable metadata must not be treated as a node with
 			// unlimited free resources, which is what an all-zero ad amounted to.
-			slog.Warn("ignoring node with unparseable class ad", "node", member.Name, "error", err)
+			slog.Warn("ignoring node with unparseable class ad", "node", memberNode, "error", err)
 			return false
 		}
 	}
@@ -1936,7 +2042,7 @@ func canDispatchResources(srv *schedulerServer, member *memberlist.Node, job *sc
 		if int(total) < job.GPUsRequired {
 			return false
 		}
-		if srv.gpuTracker.AvailableGPUs(member.Name, int(total)) < job.GPUsRequired {
+		if srv.gpuTracker.AvailableGPUs(memberNode, int(total)) < job.GPUsRequired {
 			return false
 		}
 	}
@@ -1947,7 +2053,7 @@ func canDispatchResources(srv *schedulerServer, member *memberlist.Node, job *sc
 		if int(total) < job.CPUsRequired {
 			return false
 		}
-		if srv.gpuTracker.AvailableCPUs(member.Name, int(total)) < job.CPUsRequired {
+		if srv.gpuTracker.AvailableCPUs(memberNode, int(total)) < job.CPUsRequired {
 			return false
 		}
 	}
@@ -1958,7 +2064,7 @@ func canDispatchResources(srv *schedulerServer, member *memberlist.Node, job *sc
 		if int(total) < job.MemoryRequiredMB {
 			return false
 		}
-		if srv.gpuTracker.AvailableMemory(member.Name, int(total)) < job.MemoryRequiredMB {
+		if srv.gpuTracker.AvailableMemory(memberNode, int(total)) < job.MemoryRequiredMB {
 			return false
 		}
 	}
@@ -1985,7 +2091,8 @@ func tryDispatchGroup(srv *schedulerServer, group *scheduler.JobGroup) {
 	for _, job := range queuedJobs {
 		matched := false
 		for _, member := range members {
-			if usedNodes[member.Name] || len(member.Meta) == 0 || srv.cb.IsBlocked(member.Name) {
+			name := canonicalNode(member.Name)
+			if usedNodes[name] || len(member.Meta) == 0 || srv.cb.IsBlocked(name) {
 				continue
 			}
 			if !canDispatchResources(srv, member, job) {
@@ -1994,7 +2101,7 @@ func tryDispatchGroup(srv *schedulerServer, group *scheduler.JobGroup) {
 			match, err := srv.eval.Match(job.Requirement, string(member.Meta))
 			if err == nil && match {
 				matchedMembers = append(matchedMembers, member)
-				usedNodes[member.Name] = true
+				usedNodes[name] = true
 				matched = true
 				break
 			}
@@ -2009,15 +2116,18 @@ func tryDispatchGroup(srv *schedulerServer, group *scheduler.JobGroup) {
 
 	for i, job := range queuedJobs {
 		job.EnvVars["MASTER_ADDR"] = rank0Addr
-		dispatched, attempt, ok := srv.state.Dispatch(job.ID, matchedMembers[i].Name)
+		// A gang's ranks must agree on node spelling too: MASTER_ADDR is an address, but the
+		// node name is what the bus and the tracker key on.
+		nodeName := canonicalNode(matchedMembers[i].Name)
+		dispatched, attempt, ok := srv.state.Dispatch(job.ID, nodeName)
 		if !ok || dispatched == nil {
-			logging.Job(job.ID).Warn("gang rank could not be dispatched", "node", matchedMembers[i].Name)
+			logging.Job(job.ID).Warn("gang rank could not be dispatched", "node", nodeName)
 			continue
 		}
 		// The replicated copy has no MASTER_ADDR, which is decided here at dispatch time.
 		dispatched.EnvVars = job.EnvVars
-		dispatchJob(srv, dispatched, matchedMembers[i].Name, attempt)
-		srv.appendLog(job.ID, "INFO", fmt.Sprintf("Gang-scheduled: rank %d → %s (master=%s)", i, matchedMembers[i].Name, rank0Addr))
+		dispatchJob(srv, dispatched, nodeName, attempt)
+		srv.appendLog(job.ID, "INFO", fmt.Sprintf("Gang-scheduled: rank %d → %s (master=%s)", i, nodeName, rank0Addr))
 	}
 	if err := srv.state.SetGroupState(group.GroupID, "RUNNING"); err != nil {
 		slog.Error("could not replicate group state change", "error", err)
@@ -2084,7 +2194,7 @@ func (s *schedulerServer) pruneLogs() {
 // nodeGPUInfo reads a node's advertised GPU vendor and physical GPU count from its ClassAd.
 func nodeGPUInfo(srv *schedulerServer, nodeName string) (vendor string, totalGPUs int) {
 	for _, member := range srv.clusterMembers() {
-		if member.Name != nodeName || len(member.Meta) == 0 {
+		if !strings.EqualFold(member.Name, nodeName) || len(member.Meta) == 0 {
 			continue
 		}
 		var ad map[string]interface{}
@@ -2553,7 +2663,7 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 	// mode, which registers under node_name itself.
 	masterGossipName := "master-node"
 	if cfg.NodeName != "" {
-		masterGossipName = cfg.NodeName + "-master"
+		masterGossipName = config.CanonicalNodeName(cfg.NodeName) + "-master"
 	}
 	disc, err := discovery.NewNodeDiscovery(masterGossipName, cfg.Ports.Gossip, nil, "", 0, hooks,
 		&discovery.Options{EncryptionKey: gossipKey, Profile: cfg.Gossip.Profile})

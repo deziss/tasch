@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
+	"strings"
 
 	pb "github.com/deziss/tasch/api/v1"
 	"github.com/deziss/tasch/internal/config"
@@ -21,9 +23,14 @@ func NodesCmd(cfgLoader func() *config.Config) *cobra.Command {
 }
 
 func nodesListCmd(cfgLoader func() *config.Config) *cobra.Command {
-	return &cobra.Command{
+	var groupBy string
+	cmd := &cobra.Command{
 		Use:   "nodes",
 		Short: "Show cluster nodes and hardware",
+		Long: `Show cluster nodes and hardware.
+
+--groupby summarises the fleet by one attribute, which is how you check that the Windows pool you
+just onboarded actually joined before submitting jobs with --os windows.`,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := cfgLoader()
 			client, conn := GetClient(cfg)
@@ -40,7 +47,15 @@ func nodesListCmd(cfgLoader func() *config.Config) *cobra.Command {
 				return
 			}
 
-			for nodeID, ad := range resp.WorkerNodes {
+			if groupBy != "" {
+				if err := renderGrouped(resp, groupBy); err != nil {
+					log.Fatalf("%v", err)
+				}
+				return
+			}
+
+			for _, nodeID := range sortedNodeNames(resp.WorkerNodes) {
+				ad := resp.WorkerNodes[nodeID]
 				var p map[string]interface{}
 				if err := json.Unmarshal([]byte(ad), &p); err != nil {
 					fmt.Printf("Node: %s\n  ClassAd: %s\n", nodeID, ad)
@@ -66,6 +81,13 @@ func nodesListCmd(cfgLoader func() *config.Config) *cobra.Command {
 				fmt.Printf("Node: %s  [%s]\n", nodeID, status)
 				fmt.Printf("  OS: %v | Arch: %v | Cores: %v | Memory: %vMB | GPUs: %d\n",
 					p["os"], p["architecture"], p["cpu_cores"], p["total_memory_mb"], gpuCount)
+				if product := adString(p, "os_product"); product != "" {
+					server := ""
+					if isServer, ok := p["os_is_server"].(bool); ok && isServer {
+						server = ", server"
+					}
+					fmt.Printf("  %s %s%s\n", product, adString(p, "os_build"), server)
+				}
 				fmt.Printf("  Running: %d job(s) | GPUs in use: %d/%d\n",
 					state.GetRunningJobs(), state.GetGpusAllocated(), gpuCount)
 				if state.GetCordoned() {
@@ -102,6 +124,180 @@ func nodesListCmd(cfgLoader func() *config.Config) *cobra.Command {
 			}
 		},
 	}
+	cmd.Flags().StringVar(&groupBy, "groupby", "",
+		"Summarise by attribute: os, arch, platform, os_family, os_product, os_is_server")
+	return cmd
+}
+
+// groupAttributes maps --groupby onto the ClassAd key it means.
+//
+// "arch" is accepted alongside "architecture" because that is what people type, and the mismatch is
+// exactly the sort of thing that makes an operator give up on a flag in a hurry.
+var groupAttributes = map[string]string{
+	"os":           "os",
+	"arch":         "architecture",
+	"architecture": "architecture",
+	"platform":     "platform",
+	"os_family":    "os_family",
+	"os_product":   "os_product",
+	"os_is_server": "os_is_server",
+}
+
+// renderGrouped prints the fleet grouped by one attribute, with a per-group capability summary.
+//
+// The point is to answer "what can this cluster actually run?" in one screen: how many Windows boxes,
+// how many of them are servers, how much GPU capacity the group has.
+func renderGrouped(resp *pb.WorkerStatusResponse, groupBy string) error {
+	key, ok := groupAttributes[groupBy]
+	if !ok {
+		names := make([]string, 0, len(groupAttributes))
+		for k := range groupAttributes {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		return fmt.Errorf("unknown --groupby %q; use one of: %s", groupBy, strings.Join(names, ", "))
+	}
+
+	type group struct {
+		nodes      []string
+		cores      int
+		memoryMB   uint64
+		gpus       int
+		notReady   int
+		attributes []string
+	}
+	groups := make(map[string]*group)
+	unknown := 0
+
+	for _, nodeID := range sortedNodeNames(resp.WorkerNodes) {
+		var p map[string]interface{}
+		if err := json.Unmarshal([]byte(resp.WorkerNodes[nodeID]), &p); err != nil {
+			unknown++
+			continue
+		}
+		name := groupValue(p, key)
+		g := groups[name]
+		if g == nil {
+			g = &group{}
+			groups[name] = g
+		}
+		g.nodes = append(g.nodes, nodeID)
+		if cores, ok := p["cpu_cores"].(float64); ok {
+			g.cores += int(cores)
+		}
+		if mem, ok := p["total_memory_mb"].(float64); ok {
+			g.memoryMB += uint64(mem)
+		}
+		if gpu, ok := p["gpu_count"].(float64); ok {
+			g.gpus += int(gpu)
+		}
+		if state := resp.NodeState[nodeID]; state != nil && (state.GetCordoned() || state.GetCircuitBroken()) {
+			g.notReady++
+		}
+		if key != "os_product" {
+			if product := adString(p, "os_product"); product != "" {
+				g.attributes = append(g.attributes, product)
+			}
+		}
+	}
+
+	names := make([]string, 0, len(groups))
+	for name := range groups {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		g := groups[name]
+		fmt.Printf("\n%s (%d node%s)\n", name, len(g.nodes), plural(len(g.nodes)))
+		fmt.Printf("  %d cores, %s, %d GPU%s", g.cores, humanMB(g.memoryMB), g.gpus, plural(g.gpus))
+		if g.notReady > 0 {
+			fmt.Printf(", %d not accepting jobs", g.notReady)
+		}
+		fmt.Println()
+		if variants := distinctSorted(g.attributes); len(variants) > 0 && len(variants) < len(g.nodes) {
+			fmt.Printf("  %s\n", strings.Join(variants, ", "))
+		}
+		for _, n := range g.nodes {
+			fmt.Printf("    %s\n", n)
+		}
+	}
+	if unknown > 0 {
+		fmt.Printf("\n%d node(s) reported an unreadable ClassAd.\n", unknown)
+	}
+	return nil
+}
+
+// groupValue renders the attribute a node should be grouped under, tolerating a node that does not
+// report it: an old worker build must show up as "(unknown)" rather than vanish from the listing.
+func groupValue(p map[string]interface{}, key string) string {
+	switch key {
+	case "os_is_server":
+		if v, ok := p[key].(bool); ok {
+			if v {
+				return "server"
+			}
+			return "workstation"
+		}
+		return "(unknown)"
+	default:
+		if s := adString(p, key); s != "" {
+			return s
+		}
+		return "(unknown)"
+	}
+}
+
+// adString reads a string attribute from a ClassAd.
+func adString(p map[string]interface{}, key string) string {
+	if s, ok := p[key].(string); ok {
+		return s
+	}
+	return ""
+}
+
+// sortedNodeNames makes the listing deterministic. Go randomises map iteration, so an unsorted node
+// list reads as a different cluster on every run.
+func sortedNodeNames(nodes map[string]string) []string {
+	names := make([]string, 0, len(nodes))
+	for n := range nodes {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
+}
+
+// humanMB renders a memory total the way an operator reads it.
+func humanMB(mb uint64) string {
+	switch {
+	case mb >= 1024*1024:
+		return fmt.Sprintf("%.1f TB", float64(mb)/1024/1024)
+	case mb >= 1024:
+		return fmt.Sprintf("%.0f GB", float64(mb)/1024)
+	default:
+		return fmt.Sprintf("%d MB", mb)
+	}
+}
+
+// distinctSorted returns the unique values in order.
+func distinctSorted(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // cordonCmd builds `tasch nodes cordon` and `tasch nodes uncordon`.

@@ -3,15 +3,29 @@
 ## Build
 
 ```bash
-make build       # → bin/tasch (native platform)
-make deb         # → build .deb package
-make rpm         # → build .rpm package
-make package     # → build both
-make clean       # remove binary and dist/
-make proto       # regenerate gRPC stubs
-make test        # unit tests (the test suite)
-make run-test    # build + integration test (13 scenarios)
+make build         # → bin/tasch (native platform)
+make build-all     # compile-check all six GOOS/GOARCH targets, no artifacts
+make test          # unit tests
+make test-windows  # compile-check the Windows tree (incl. its tests) from Linux/macOS
+make deb           # → build .deb package
+make rpm           # → build .rpm package
+make package       # → build both
+make clean         # remove binary and dist/
+make proto         # regenerate gRPC stubs
+make run-test      # build + integration test (13 scenarios)
 ```
+
+### On Windows
+
+```powershell
+go build -o bin\tasch.exe .\cmd\tasch   # a native build needs no script
+.\build.ps1                             # full cross-compile + checksums
+.\build.ps1 -Only windows/amd64
+.\build.ps1 -SkipTests
+```
+
+`build.ps1` uses the same flags as `build.sh` and the Makefile, so an artifact built on Windows
+matches one built on Linux. Prefer it to `build.sh`, which needs a POSIX shell.
 
 ### Cross-Platform Build
 
@@ -30,7 +44,20 @@ Outputs to `dist/bin/`:
 | `tasch-darwin-amd64` | macOS | Intel |
 | `tasch-darwin-arm64` | macOS | Apple Silicon |
 
-Builds use `-ldflags="-s -w"` to strip debug symbols. 32-bit targets are not supported.
+Builds use `-trimpath -ldflags="-s -w"` to strip debug symbols and build paths. 32-bit targets are not
+supported.
+
+### Why the whole matrix is compiled on every change
+
+Platform-specific code lives behind build tags, so a change to `exec_windows.go` or
+`service_windows.go` compiles fine on a Linux laptop and breaks only in the Windows binary. `go build
+./...`, `go vet ./...` and `go test ./...` all share that blind spot. CI compiles all six targets and
+runs the real test suite on a Windows runner; locally, `make build-all` and `make test-windows` cover
+the compile half of that.
+
+Tests that genuinely need Windows (Job Objects, the SCM, DPAPI) can only *run* on Windows. On Linux
+they are excluded by build tag, not skipped, so `make test-windows` says plainly that it only checked
+they compile.
 
 ## Project Structure
 
@@ -45,13 +72,31 @@ internal/
                                # retry, async persistence, dispatch handshake, walltime enforcer
     worker.go                  # Executor, dispatch stream reconnect, gRPC keepalive, start acknowledgement
     exec_unix.go               # Unix sh -c command builder  (//go:build !windows)
-    exec_windows.go            # Windows cmd.exe command builder (//go:build windows)
+    exec_windows.go            # Windows cmd.exe + Job Object confinement (//go:build windows)
+    service.go                 # Shared service lifecycle: ServiceNode, drain, ServiceOptions
+    service_windows.go         # SCM handler + install (//go:build windows)
+    service_linux.go           # Installs the shipped systemd unit (//go:build linux)
+    service_other.go           # Unsupported-platform stubs
+    scm_windows.go             # Least-privilege SCM access, so `service status` works unelevated
     metrics.go                 # 10 Prometheus metrics
     stop.go                    # PID stop + SIGKILL fallback
   cli/
     jobs.go                    # tasch jobs * subcommands + dead letter queue
-    nodes.go                   # tasch nodes
+    nodes.go                   # tasch nodes, --groupby os|arch|platform|...
+    placement.go               # --os/--arch/--platform composed into the CEL requirement
     connect.go                 # gRPC client from config
+  onboard/                     # tasch doctor / tasch firewall
+    probes.go                  # DNS, TCP, UDP, TLS probes; hints name the machine and the command
+    time_*.go                  # Time-sync check: w32tm / timedatectl / systemsetup
+    firewall_*.go              # Scoped rule planning + apply, per platform
+  secret/                      # Where a node's access token lives, outside config.yaml
+    secret.go                  # Refs, store/resolve/delete
+    protect_windows.go         # DPAPI, current user (//go:build windows)
+    protect_other.go           # 0600 file; no OS facility available (//go:build !windows)
+  config/
+    config.go                  # Config YAML + TLS + env overrides + secret-ref resolution
+    statedir*.go               # %ProgramData%\tasch | /var/lib/tasch | ~/.tasch
+  logging/rotate.go            # Size-bounded log rotation
 pkg/
   profiler/
     profiler.go                # Shared ClassAd struct + profiling + gossip size fitting

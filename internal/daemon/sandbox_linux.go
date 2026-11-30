@@ -151,6 +151,11 @@ func (s *sandbox) applyTo(cmd *exec.Cmd, command string) error {
 		return nil
 	}
 	s.spec.Command = command
+	interpreter, err := unixInterpreter(cmd.Env)
+	if err != nil {
+		return err
+	}
+	s.spec.Shell = interpreter
 	self, args, err := sandboxReexec()
 	if err != nil {
 		return fmt.Errorf("locate own binary for sandbox re-exec: %w", err)

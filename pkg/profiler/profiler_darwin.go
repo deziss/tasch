@@ -7,6 +7,21 @@ import (
 	"strings"
 )
 
+// detectOSDetails fills the cross-OS placement fields for macOS.
+//
+// ProductVersion is what "About This Mac" shows ("15.1"), and it is the only version figure
+// macOS keeps in one stable place, so it is the build. The product is the constant "macos":
+// every Mac since the 2000s has been the same product, so a requirement that pins the product
+// is one that pins the family. isServer is false: macOS does not ship a server edition in any
+// sense that placement would use.
+func detectOSDetails() osDetails {
+	d := osDetails{family: "darwin", product: "macos"}
+	if out, err := probe("sw_vers", "-productVersion"); err == nil {
+		d.build = strings.TrimSpace(string(out))
+	}
+	return d
+}
+
 // DetectGPUs detects Apple Silicon / AMD / Intel GPUs on macOS.
 // DetectGPUDetail reports the accelerators on this node, and which vendor supplied them.
 //

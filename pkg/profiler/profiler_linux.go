@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/shirou/gopsutil/v3/host"
 )
 
 // DetectGPUDetail reports the accelerators on this node, and which vendor supplied them.
@@ -56,44 +58,9 @@ func detectNVIDIAGPUsCSV(smiPath string) (GPUInventory, bool) {
 		return GPUInventory{}, false
 	}
 
-	var inv GPUInventory
-	freeMB := -1
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		fields := strings.Split(line, ",")
-		if len(fields) < 2 {
-			continue
-		}
-		inv.Models = append(inv.Models, strings.TrimSpace(fields[0]))
-		mem, _ := strconv.Atoi(strings.TrimSpace(fields[1]))
-		inv.MemoryMB = append(inv.MemoryMB, mem)
-
-		if len(fields) >= 3 {
-			if free, err := strconv.Atoi(strings.TrimSpace(fields[2])); err == nil {
-				if freeMB < 0 || free < freeMB {
-					freeMB = free
-				}
-			}
-		}
-		if len(fields) >= 4 {
-			if util, err := strconv.Atoi(strings.TrimSpace(fields[3])); err == nil && util > inv.UtilPct {
-				inv.UtilPct = util
-			}
-		}
-	}
-	if len(inv.Models) == 0 {
-		return GPUInventory{}, false
-	}
-	if freeMB >= 0 {
-		inv.FreeMB = freeMB
-	}
-
 	// The CUDA version has no --query-gpu field, so this path simply does not report it rather
 	// than going back to scraping the banner for it.
-	return inv, true
+	return parseNVIDIACSV(out)
 }
 
 // detectAMDGPUs queries rocm-smi for AMD GPU information.
@@ -183,6 +150,37 @@ func detectAMDGPUsFallback(smiPath string) (GPUInventory, bool) {
 	}
 
 	return inv, count > 0
+}
+
+// detectOSDetails fills the cross-OS placement fields from /etc/os-release.
+//
+// The ID field is the product (stable across releases: "ubuntu" on 20.04 and 24.04 alike),
+// the build is VERSION_ID when present, then the pretty name's version, then the kernel
+// version as the last resort. isServer is always false on Linux: there is no client/server
+// product split the way Windows has one, and a bare "true" would let a "server-only"
+// requirement match every Linux node, which is not what the requirement means.
+func detectOSDetails() osDetails {
+	kernelVersion := ""
+	if info, err := host.Info(); err == nil {
+		kernelVersion = info.KernelVersion
+	}
+
+	content, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		// /etc/os-release is absent only on very old or minimal distros. gopsutil has the
+		// platform facts, so use those rather than giving up.
+		if info, err := host.Info(); err == nil {
+			d := parseLinuxOSRelease("", kernelVersion)
+			if pf := strings.ToLower(info.PlatformFamily); pf != "" {
+				d.product = pf
+			} else if p := strings.ToLower(info.Platform); p != "" {
+				d.product = p
+			}
+			return d
+		}
+		return osDetails{family: "linux", product: "unknown"}
+	}
+	return parseLinuxOSRelease(string(content), kernelVersion)
 }
 
 // detectJetsonGPUS queries tegrastats or sysfs for Nvidia Jetson embedded hardware.

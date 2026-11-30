@@ -18,7 +18,7 @@ LDFLAGS := -s -w \
 	-X '$(MODULE)/internal/version.BuildDate=$(BUILD_DATE)'
 GOFLAGS := -trimpath
 
-.PHONY: all build clean proto test test-race lint vet fmt fmt-check vulncheck verify run-test package deb rpm checksums version
+.PHONY: all build build-all clean proto test test-race test-windows lint vet fmt fmt-check vulncheck verify run-test package deb rpm checksums version
 
 all: verify build
 
@@ -26,6 +26,27 @@ build:
 	@echo "Building tasch $(VERSION) ($(COMMIT))..."
 	CGO_ENABLED=0 go build $(GOFLAGS) -ldflags="$(LDFLAGS)" -o $(BINARY_DIR)/tasch ./cmd/tasch
 	@echo "Done. Binary: $(BINARY_DIR)/tasch"
+
+# Compiles every target from one command, without producing artifacts. On a mixed-OS cluster a change
+# to a build-tagged file breaks exactly one GOOS, and `make build` compiles only the host's, so this
+# is what catches it before push. Windows users: .\build.ps1 is the equivalent.
+build-all:
+	@for goos in linux windows darwin; do \
+		for goarch in amd64 arm64; do \
+			printf '  %s/%s\n' $$goos $$goarch; \
+			CGO_ENABLED=0 GOOS=$$goos GOARCH=$$goarch go build $(GOFLAGS) ./... || exit 1; \
+		done; \
+	done
+	@echo "All targets compile."
+
+# Compile-checks the Windows tree, including its tests. The Windows exec and Job Object tests cannot
+# run on Linux, but a test file that stopped compiling would otherwise be caught only by CI, after
+# the change had already been pushed.
+test-windows:
+	@echo "Compile-checking windows/amd64 tests..."
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go test -run XXX_NONE ./... >/dev/null
+	@echo "Windows tree compiles. Run the tests themselves on Windows or in CI."
 
 version:
 	@echo $(VERSION)

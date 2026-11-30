@@ -87,6 +87,51 @@ At dispatch time, the master injects the correct GPU visibility env var into the
 
 ## Platform-Agnostic Worker Execution
 
+One dispatch path, one job loop; only the boundary with the OS differs. The worker never branches on
+the OS it is running on, and a job's submitter never has to know where it will land.
+
+Two things cross the boundary:
+
+1. **Command builder** (`exec_unix.go` / `exec_windows.go`) turns a job's command string into an
+   argument vector. `shell` in the config picks `sh -c`, `bash -c`, `cmd /c` or `powershell -c`, and
+   the worker's platform default applies when the submitter named no shell. A submitter on a Windows
+   laptop can therefore run a PowerShell script on a Linux worker by naming `powershell` and letting
+   placement put the job on the one Windows node.
+2. **Confinement** is where the platforms genuinely differ, and Tasch does not pretend otherwise:
+
+   | | Linux | Windows |
+   |---|---|---|
+   | Mechanism | cgroup v2 (`Delegate=` in the unit) | Job Object |
+   | Memory | enforced, OOM-killed outside the job | enforced, but no OOM killer — the job fails inside itself |
+   | PIDs | `pids.max` | `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` |
+   | CPU | `cpu.max` quota | no CPU quota is available |
+   | Tree kill | cgroup membership | `KILL_ON_JOB_CLOSE` |
+
+   Windows processes are created suspended, assigned to the job object, and only then resumed. The
+   ordering is load-bearing: a process can be spawned into the parent's job in the window between
+   being created and being assigned, which is how a job escapes confinement.
+
+   Because `WasOOMKilled()` has no Windows equivalent, the worker logs what job objects do and do not
+   enforce at startup rather than reporting a false OOM or staying silent.
+
+## Placement Across Operating Systems
+
+In a mixed fleet "run this on a node with a GPU" is frequently unsatisfiable for a reason the submitter
+can see and the scheduler cannot act on: a CUDA binary on an AMD or a Windows node. So placement
+attributes are first-class and checked in two places:
+
+- **Client-side**, `internal/cli/placement.go` composes `--os`, `--arch` and `--platform` into the
+  same CEL expression a hand-written requirement produces, refusing a flag that contradicts the
+  expression rather than producing an expression that can never be true.
+- **Master-side**, `matchmaker.Satisfiable` rejects a requirement no node can satisfy *at submit
+  time*, with the values the fleet does advertise. Without it a typo like `ad.os == "freebsd"`
+  compiles, submits successfully, and leaves the job queued forever.
+
+The check deliberately abstains when the fleet has not reported the attribute yet. A cluster that
+started sixty seconds ago has not had every node gossip its ClassAd, and rejecting a valid Windows
+requirement during that window would be worse than letting it queue for a few seconds.
+
+
 Worker subprocess creation is handled by build-tag-selected helpers:
 - `exec_unix.go` (`//go:build !windows`): `sh -c <command>`
 - `exec_windows.go` (`//go:build windows`): `cmd.exe /d /c <command>` with `HideWindow: true` (no popup console)
@@ -172,12 +217,28 @@ internal/
     worker.go                  # Executor + dispatch stream reconnect + gRPC keepalive + handshake
     exec_unix.go               # sh -c command builder (linux/darwin/etc.)
     exec_windows.go            # cmd.exe /d /c builder (hidden window)
+    cgroup_windows.go          # Job Object confinement: memory + PID ceilings, tree kill
+    service.go                 # Shared service lifecycle (ServiceNode, drain, ServiceOptions)
+    service_windows.go         # SCM handler + install  (//go:build windows)
+    service_linux.go           # Installs the shipped systemd unit  (//go:build linux)
+    scm_windows.go             # Least-privilege SCM access for read-only status
     metrics.go                 # Prometheus metric definitions
     stop.go                    # PID-based stop with SIGKILL fallback
   cli/
     jobs.go                    # tasch jobs * commands + dead letters
-    nodes.go                   # tasch nodes
+    nodes.go                   # tasch nodes, --groupby
+    placement.go               # --os/--arch/--platform composed into the CEL requirement
     connect.go                 # gRPC client from config
+  onboard/                     # tasch doctor + tasch firewall
+    probes.go                  # DNS / TCP / UDP / TLS probes, hints that name the machine
+    time_*.go                  # Time-sync check per OS (w32tm, timedatectl, systemsetup)
+    firewall_*.go              # Scoped inbound rules, planned and applied per platform
+  secret/                      # Where a node's access token lives, outside config.yaml
+    protect_windows.go         # DPAPI, current user  (//go:build windows)
+    protect_other.go           # 0600 file; no OS facility exists  (//go:build !windows)
+  config/
+    statedir.go (+_windows/_other)  # %ProgramData%\tasch | /var/lib/tasch | ~/.tasch
+  logging/                     # Log file + size-bounded rotation
 pkg/
   profiler/
     profiler.go                # Shared ClassAd struct + profiling + gossip size fitting

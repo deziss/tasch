@@ -11,7 +11,7 @@ import (
 	"github.com/deziss/tasch/internal/cli"
 	"github.com/deziss/tasch/internal/config"
 	"github.com/deziss/tasch/internal/daemon"
-	"github.com/deziss/tasch/internal/logging"
+	"github.com/deziss/tasch/internal/secret"
 	"github.com/deziss/tasch/internal/setup"
 	"github.com/deziss/tasch/internal/version"
 	"github.com/spf13/cobra"
@@ -20,6 +20,10 @@ import (
 var configPath string
 
 func main() {
+	// Teach the config loader about the secret store before anything can read a config, so a
+	// client_token written as a reference resolves for every subcommand.
+	secret.Install()
+
 	rootCmd := &cobra.Command{
 		Use:   "tasch",
 		Short: "Tasch — Distributed Task Scheduler",
@@ -41,10 +45,14 @@ Get started:
 	rootCmd.AddCommand(setupCmd())
 	rootCmd.AddCommand(startCmd())
 	rootCmd.AddCommand(stopCmd())
+	rootCmd.AddCommand(serviceCmd(loadConfig))
 	rootCmd.AddCommand(cli.NodesCmd(loadConfig))
 	rootCmd.AddCommand(cli.JobsCmd(loadConfig))
 	rootCmd.AddCommand(cli.ReserveCmd(loadConfig))
 	rootCmd.AddCommand(clusterCmd(loadConfig))
+	rootCmd.AddCommand(doctorCmd(loadConfig))
+	rootCmd.AddCommand(firewallCmd(loadConfig))
+	rootCmd.AddCommand(tokenCmd())
 	rootCmd.AddCommand(versionCmd())
 	rootCmd.AddCommand(configCmd())
 	rootCmd.AddCommand(sandboxInitCmd())
@@ -94,7 +102,9 @@ func setupCmd() *cobra.Command {
 			}
 
 			fmt.Printf("\nConfig written to %s\n", configPath)
-			fmt.Println("Start with: tasch start")
+			// Not just "start with tasch start": on Windows that command leaves the node blocked by
+			// the firewall and dead at logoff, which is the failure operators actually hit.
+			fmt.Print(setup.NextSteps(cfg))
 		},
 	}
 
@@ -115,6 +125,10 @@ func startCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "start",
 		Short: "Start tasch (master/worker/both based on config)",
+		Long: "Start a tasch node in the foreground.\n\n" +
+			"Stops gracefully on Ctrl+C (SIGINT/SIGTERM), letting running jobs finish within\n" +
+			"drain_timeout. When started by a service manager, which offers no console to signal,\n" +
+			"the node hands its lifecycle over to the service manager instead.",
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg := loadConfig()
 
@@ -123,9 +137,23 @@ func startCmd() *cobra.Command {
 				os.Exit(1)
 			}
 
+			// A service has no console, so its log has to go to a file. Installed before anything
+			// starts, so every daemon event - including memberlist's and gRPC's, which use the
+			// standard log package - lands in one parseable stream.
+			logDest := setupLogging(cfg)
+
+			// Started by the service control manager: from here the SCM drives start and stop.
+			if daemon.RunningAsService() {
+				if err := daemon.RunService(daemon.ServiceName(), newServiceNode(cfg),
+					time.Duration(cfg.DrainTimeout)*time.Second); err != nil {
+					log.Fatalf("Service: %v", err)
+				}
+				return
+			}
+
 			// Double-start prevention. Check that the PID is actually alive rather than trusting
-			// the file's existence — a stale file from a crash would otherwise block every
-			// subsequent start, and systemd would restart-loop into a failed unit.
+			// the file's existence - a stale file from a crash would otherwise block every
+			// subsequent start, and the supervisor would restart-loop into a failed unit.
 			if pid, running := daemon.IsRunning(); running {
 				fmt.Printf("Tasch is already running (PID %d). Stop with: tasch stop\n", pid)
 				os.Exit(1)
@@ -138,68 +166,22 @@ func startCmd() *cobra.Command {
 				log.Fatalf("Invalid configuration: %v", err)
 			}
 
-			// Install the structured logger before anything starts, so every daemon event —
-			// including memberlist's and gRPC's, which use the standard log package — lands in
-			// one parseable stream.
-			logging.Setup(cfg.LogFormat, cfg.LogLevel)
-
-			fmt.Printf("Starting tasch (%s mode)...\n", cfg.Role)
-
-			var masterHandle *daemon.MasterHandle
-			var workerCancel func()
-
-			if cfg.Role == "master" || cfg.Role == "both" {
-				var err error
-				masterHandle, err = daemon.StartMaster(cfg)
-				if err != nil {
-					log.Fatalf("Master failed to start: %v", err)
-				}
+			n, err := boot(cfg)
+			if err != nil {
+				log.Fatalf("%v", err)
 			}
-
-			if cfg.Role == "worker" || cfg.Role == "both" {
-				var err error
-				workerCancel, err = daemon.StartWorker(cfg)
-				if err != nil {
-					log.Fatalf("Worker failed to start: %v", err)
-				}
+			if logDest != "" {
+				n.printf("  Log: %s", logDest)
 			}
-
-			if err := daemon.WritePID(); err != nil {
-				// Without a PID file `tasch stop` cannot find this process.
-				log.Printf("Warning: could not write PID file: %v", err)
-			}
-
-			fmt.Println("Tasch is running. Stop with: tasch stop")
+			n.printf("Tasch is running. Stop with: tasch stop")
 
 			sigChan := make(chan os.Signal, 1)
 			signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-			<-sigChan
+			sig := <-sigChan
+			n.printf("Received %v, shutting down...", sig)
 
-			fmt.Println("\nShutting down...")
-
-			// Graceful drain: stop accepting new jobs, wait for running to finish
-			if masterHandle != nil {
-				masterHandle.Draining.Store(true)
-				fmt.Printf("Draining (waiting up to %ds for running jobs)...\n", cfg.DrainTimeout)
-				deadline := time.Now().Add(time.Duration(cfg.DrainTimeout) * time.Second)
-				for time.Now().Before(deadline) {
-					running := masterHandle.Queue.RunningJobs()
-					if len(running) == 0 {
-						break
-					}
-					fmt.Printf("  %d jobs still running...\n", len(running))
-					time.Sleep(2 * time.Second)
-				}
-			}
-
-			if workerCancel != nil {
-				workerCancel()
-			}
-			if masterHandle != nil {
-				masterHandle.Cancel()
-			}
-			daemon.RemovePID()
-			fmt.Println("Tasch stopped.")
+			n.drain(time.Duration(cfg.DrainTimeout) * time.Second)
+			n.printf("Tasch stopped.")
 		},
 	}
 }

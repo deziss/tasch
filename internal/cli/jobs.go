@@ -63,19 +63,51 @@ func JobsCmd(cfgLoader func() *config.Config) *cobra.Command {
 	var submitArray string
 	var submitPartition string
 	var submitAccount string
+	var submitOS, submitArch, submitPlatform string
 
 	submitCmd := &cobra.Command{
 		Use:   "submit [cel_expression] [command]",
 		Short: "Submit a new job to the cluster",
-		Args:  cobra.ExactArgs(2),
+		Long: `Submit a new job to the cluster.
+
+With two arguments the first is a CEL requirement over the node's ClassAd and the second the command:
+
+  tasch jobs submit "ad.gpu_count >= 2" "python train.py"
+
+With one argument it is the command, and any constraint comes from --os, --arch or --platform:
+
+  tasch jobs submit --platform windows/amd64 "report.bat"
+
+Passing the requirement as "" with the command in the second position still works, and is what
+scripts written before the placement flags use.`,
+		Args: cobra.RangeArgs(1, 2),
 		Run: func(cmd *cobra.Command, args []string) {
+			// Which argument is the command depends on how many were given, so a one-argument
+			// submission cannot be read as a requirement with no command - the mistake the empty
+			// quoted argument existed to avoid.
+			expr, command := "true", args[0]
+			if len(args) == 2 {
+				expr, command = args[0], args[1]
+			}
+
+			requirement, err := composeRequirement(expr, submitOS, submitArch, submitPlatform)
+			if err != nil {
+				log.Fatalf("%v", err)
+			}
+			// No positional expression and no placement flags means the job may run anywhere. The
+			// master rejects an empty requirement, because an empty CEL string is more often a shell
+			// quoting mistake than an intentional "anything".
+			if requirement == "" {
+				requirement = "true"
+			}
+
 			cfg := cfgLoader()
 			client, conn := GetClient(cfg)
 			defer func() { _ = conn.Close() }()
 
 			resp, err := client.SubmitJob(context.Background(), &pb.SubmitJobRequest{
-				CelRequirement:   args[0],
-				Command:          args[1],
+				CelRequirement:   requirement,
+				Command:          command,
 				Priority:         submitPriority,
 				User:             submitUser,
 				WalltimeSeconds:  submitWalltime,
@@ -101,6 +133,9 @@ func JobsCmd(cfgLoader func() *config.Config) *cobra.Command {
 				return
 			}
 			fmt.Printf("Job submitted!\n  ID:       %s\n  Status:   %s\n", resp.JobId, resp.Status)
+			if requirement != "true" {
+				fmt.Printf("  Requires: %s\n", requirement)
+			}
 			if len(submitDependsOn) > 0 {
 				fmt.Printf("  After:    %s\n", strings.Join(submitDependsOn, ", "))
 			}
@@ -129,6 +164,12 @@ func JobsCmd(cfgLoader func() *config.Config) *cobra.Command {
 		"Account to charge (default: your first account); must be one you belong to")
 	submitCmd.Flags().StringVar(&submitArray, "array", "",
 		"Submit as an array: \"1-100\", \"1-100%5\" to run 5 at a time, or \"1,4,7\"")
+	submitCmd.Flags().StringVar(&submitOS, "os", "",
+		"Run only on this OS: linux, windows, darwin")
+	submitCmd.Flags().StringVar(&submitArch, "arch", "",
+		"Run only on this CPU architecture: amd64, arm64")
+	submitCmd.Flags().StringVar(&submitPlatform, "platform", "",
+		"Shorthand for --os and --arch: windows/amd64, linux/arm64")
 
 	// --- train ---
 	var trainNodes int32
@@ -139,20 +180,29 @@ func JobsCmd(cfgLoader func() *config.Config) *cobra.Command {
 	var trainWalltime int32
 	var trainMasterPort int32
 	var trainEnvVars []string
+	var trainOS, trainArch, trainPlatform string
 
 	trainCmd := &cobra.Command{
 		Use:   "train [command]",
 		Short: "Submit a distributed training job across multiple nodes",
 		Long: `Submit a distributed training job that runs the same command on N nodes.
-Auto-injected env vars: $RANK, $WORLD_SIZE, $MASTER_ADDR, $MASTER_PORT, $LOCAL_RANK, $NPROC_PER_NODE`,
+Auto-injected env vars: $RANK, $WORLD_SIZE, $MASTER_ADDR, $MASTER_PORT, $LOCAL_RANK, $NPROC_PER_NODE
+
+A gang must land on identical machines to talk to itself, so --os/--arch/--platform constrain every
+rank: a job that placed rank 0 on Linux and rank 1 on Windows would never connect.`,
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
+			requirement, err := composeRequirement(trainRequirement, trainOS, trainArch, trainPlatform)
+			if err != nil {
+				log.Fatalf("%v", err)
+			}
+
 			cfg := cfgLoader()
 			client, conn := GetClient(cfg)
 			defer func() { _ = conn.Close() }()
 
 			resp, err := client.SubmitDistributedJob(context.Background(), &pb.SubmitDistributedJobRequest{
-				CelRequirement:  trainRequirement,
+				CelRequirement:  requirement,
 				Command:         args[0],
 				NumNodes:        trainNodes,
 				GpusPerNode:     trainGPUsPerNode,
@@ -170,6 +220,7 @@ Auto-injected env vars: $RANK, $WORLD_SIZE, $MASTER_ADDR, $MASTER_PORT, $LOCAL_R
 			fmt.Printf("  Group ID:       %s\n", resp.GroupId)
 			fmt.Printf("  Nodes:          %d\n", trainNodes)
 			fmt.Printf("  GPUs/node:      %d\n", trainGPUsPerNode)
+			fmt.Printf("  Requires:       %s\n", requirement)
 			fmt.Printf("  Status:         %s\n", resp.Status)
 			fmt.Printf("  Rank jobs:      %s\n", strings.Join(resp.JobIds, ", "))
 			fmt.Printf("\nMonitor:\n")
@@ -186,6 +237,10 @@ Auto-injected env vars: $RANK, $WORLD_SIZE, $MASTER_ADDR, $MASTER_PORT, $LOCAL_R
 	trainCmd.Flags().Int32VarP(&trainWalltime, "walltime", "w", 0, "Max execution time in seconds")
 	trainCmd.Flags().Int32Var(&trainMasterPort, "master-port", 29500, "DDP coordination port")
 	trainCmd.Flags().StringSliceVarP(&trainEnvVars, "env", "e", nil, "Environment variables (KEY=VALUE)")
+	trainCmd.Flags().StringVar(&trainOS, "os", "", "Run every rank on this OS: linux, windows, darwin")
+	trainCmd.Flags().StringVar(&trainArch, "arch", "", "Run every rank on this CPU architecture: amd64, arm64")
+	trainCmd.Flags().StringVar(&trainPlatform, "platform", "",
+		"Shorthand for --os and --arch: windows/amd64, linux/arm64")
 
 	// --- cancel ---
 	cancelCmd := &cobra.Command{

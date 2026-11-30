@@ -252,3 +252,44 @@ func cgroupUnavailableReason() string {
 	}
 	return cgroupBaseErr.Error()
 }
+
+// limitMechanism names the enforcement layer for the worker's startup log.
+func limitMechanism() string { return "cgroup v2" }
+
+// limitsCaveat reports a cross-platform difference an operator on a mixed cluster needs to know.
+// cgroup v2 is the reference implementation Tasch compares the others against, so there is nothing
+// to caveat here.
+func limitsCaveat() string { return "" }
+
+// limitsDescription reports what this job is actually confined to, for the worker's log. The
+// cgroup's own files are the source of truth, so this reflects what was written rather than what
+// was requested.
+func (c *jobCgroup) limitsDescription() string {
+	if c == nil {
+		return "unconfined"
+	}
+	parts := []string{}
+	if v := c.readOrEmpty("memory.max"); v != "" && v != "max" {
+		parts = append(parts, "mem<="+v+"B")
+	}
+	if v := c.readOrEmpty("cpu.max"); v != "" && !strings.HasPrefix(v, "max") {
+		parts = append(parts, "cpu="+v)
+	}
+	if v := c.readOrEmpty("pids.max"); v != "" && v != "max" {
+		parts = append(parts, "pids<="+v)
+	}
+	if len(parts) == 0 {
+		return "unconfined"
+	}
+	return strings.Join(parts, " ")
+}
+
+// readOrEmpty reads a cgroup file, returning "" when it is unavailable so the caller can describe
+// the limits it can see without logging an error for each absent one.
+func (c *jobCgroup) readOrEmpty(file string) string {
+	b, err := os.ReadFile(filepath.Join(c.path, file))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}

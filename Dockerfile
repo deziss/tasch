@@ -4,7 +4,8 @@
 # and no build cache — only the stripped binary Makefile's own `build` target produces, so a
 # container build and `make build` yield the same artifact.
 
-FROM golang:1.25-alpine AS builder
+# The go directive in go.mod requires 1.26; an older tag cannot compile this module.
+FROM golang:1.26-alpine AS builder
 WORKDIR /src
 
 # Dependencies before source so `go mod download` is cached across builds that only touch code.

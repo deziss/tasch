@@ -40,6 +40,12 @@ type sandboxSpec struct {
 	Command  string `json:"command"`
 	Hostname string `json:"hostname"`
 
+	// Shell is the interpreter the job pinned for itself (see shell.go), empty for the default.
+	// It travels in the spec because the helper, not the worker's exec.Cmd, is what finally runs
+	// the job - so the job's own choice of interpreter would otherwise be lost exactly when
+	// isolation is enabled, which is the opposite of what a submitter would expect.
+	Shell string `json:"shell,omitempty"`
+
 	// Scratch is the job's working directory on the host. WorkdirIn is where it appears to the
 	// job, which differs from Scratch only under pivot_root.
 	Scratch   string `json:"scratch"`

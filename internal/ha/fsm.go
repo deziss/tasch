@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,6 +14,14 @@ import (
 )
 
 // Cordons is the set of nodes taken out of scheduling rotation, replicated alongside job state.
+//
+// Every method canonicalises the node name. A cordon is keyed by name and consulted by the
+// scheduler on every placement decision using the name the node advertised through gossip, while
+// it is *written* by an operator typing a name at a prompt. On a mixed-OS cluster those two spell
+// the same machine differently unless one spelling is imposed: a Windows host advertises
+// DESKTOP-1A2B3C and an operator types desktop-1a2b3c, and the cordon then appears to succeed
+// while changing nothing. Normalising here, at the owner of the map, means no caller can get it
+// wrong.
 type Cordons struct {
 	mu      sync.RWMutex
 	entries map[string]CordonEntry
@@ -28,15 +37,24 @@ func NewCordons() *Cordons {
 	return &Cordons{entries: make(map[string]CordonEntry)}
 }
 
+// canonicalNode is the map key form of a node name: lower case, trimmed, without the trailing dot
+// an absolute FQDN carries. It matches config.CanonicalNodeName; it is restated here so this
+// package does not depend on the configuration layer for a property of its own key space.
+func canonicalNode(node string) string {
+	node = strings.ToLower(strings.TrimSpace(node))
+	return strings.TrimSuffix(node, ".")
+}
+
 func (c *Cordons) Set(node, reason string, at time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[node] = CordonEntry{Reason: reason, Since: at}
+	c.entries[canonicalNode(node)] = CordonEntry{Reason: reason, Since: at}
 }
 
 func (c *Cordons) Clear(node string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	node = canonicalNode(node)
 	_, was := c.entries[node]
 	delete(c.entries, node)
 	return was
@@ -45,14 +63,14 @@ func (c *Cordons) Clear(node string) bool {
 func (c *Cordons) IsCordoned(node string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	_, ok := c.entries[node]
+	_, ok := c.entries[canonicalNode(node)]
 	return ok
 }
 
 func (c *Cordons) Reason(node string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.entries[node].Reason
+	return c.entries[canonicalNode(node)].Reason
 }
 
 func (c *Cordons) Snapshot() map[string]CordonEntry {
@@ -65,12 +83,18 @@ func (c *Cordons) Snapshot() map[string]CordonEntry {
 	return out
 }
 
+// Restore replaces the cordon set from persisted or replicated state.
+//
+// Keys are canonicalised on the way in, which also migrates a set saved by a version that stored
+// the raw name: a cordon recorded as "DESKTOP-1A2B3C" before a worker's name was normalised still
+// binds to that worker after the upgrade instead of lingering as a cordon for a node that does
+// not exist.
 func (c *Cordons) Restore(entries map[string]CordonEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries = make(map[string]CordonEntry, len(entries))
 	for node, entry := range entries {
-		c.entries[node] = entry
+		c.entries[canonicalNode(node)] = entry
 	}
 }
 

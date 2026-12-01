@@ -70,7 +70,7 @@ jobs:
       # Everything here is skipped on workflow_dispatch, which has no semver ref: metadata-action
       # derives its tags from the ref, so a manual run would tag an unreleased tree `latest` and
       # overwrite a real release. The image a dispatch run wants is the CI job's.
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
         if: startsWith(github.ref, 'refs/tags/v')
 
       - uses: docker/setup-buildx-action@v3

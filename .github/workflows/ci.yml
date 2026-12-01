@@ -27,11 +27,14 @@ jobs:
     name: Test on Windows
     runs-on: windows-latest
     steps:
+      - name: Check out LF line endings
+        # A Windows runner sets core.autocrlf=true globally, so checkout hands the worktree CRLF
+        # line endings and gofmt then reports *every* file as unformatted. Pinning the repo config
+        # before checkout makes the formatting check test the code rather than the runner.
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
-        with:
-          # A Windows runner checks out with CRLF by default, which makes gofmt report every file as
-          # unformatted and fails the job for a reason that has nothing to do with the change.
-          core.autocrlf: input
 
       - uses: actions/setup-go@v5
         with:
@@ -126,7 +129,11 @@ jobs:
           install-go: false
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        # v6 of the action pins golangci-lint 1.x, which is built with an older Go than this
+        # module targets and refuses to load the config at all ("the Go language version used to
+        # build golangci-lint is lower than the targeted Go version"). v8+ installs golangci-lint
+        # 2.x, which also reads the `version: "2"` config used here.
+        uses: golangci/golangci-lint-action@v9
         with:
           version: latest
 
@@ -193,6 +200,10 @@ jobs:
         with:
           context: .
           push: false
+          # The smoke test below runs `docker run`, which reads the image from the *classic*
+          # image store. A buildx build without `load` leaves the result only in the buildkit
+          # cache, and `docker run tasch:ci` then tries to pull it from Docker Hub instead.
+          load: true
           platforms: linux/amd64
           tags: tasch:ci
           cache-from: type=gha

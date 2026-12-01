@@ -52,7 +52,11 @@ func TestRotationKeepsSizeBoundedAndBackupsCounted(t *testing.T) {
 	}
 	// Access on Windows is decided by the file's ACL, not the mode bits, and Go synthesises the
 	// bits there, so the check would only ever test Go's own mapping.
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+	//
+	// The file is deliberately created 0640 — owner read/write, log group read — so only the
+	// world bits may be clear of read access. Checking 0o077 here would fail on the writer's own
+	// intended mode.
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o007 != 0 {
 		t.Errorf("log file mode is %v; a service log should not be world-readable", info.Mode().Perm())
 	}
 }

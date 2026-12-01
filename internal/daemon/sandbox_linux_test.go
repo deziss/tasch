@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,22 +47,64 @@ func useTestHelper(t *testing.T) {
 	t.Cleanup(func() { sandboxReexec = prev })
 }
 
-// requireNamespaces skips when this kernel will not let the test create user namespaces, which
-// is the case in some CI sandboxes and on hosts where an administrator disabled them.
+// sandboxProbeEnv marks the mount probe helper. It is separate from the sandbox helper marker so
+// the two helpers cannot be confused for each other.
+const sandboxProbeEnv = "TASCH_TEST_SANDBOX_MOUNT_PROBE"
+
+// TestSandboxMountProbe is the second helper. It runs inside the namespaces requireNamespaces
+// clones and performs the first thing buildSandbox does: detach mount propagation. That step,
+// not namespace creation, is what a locked-down host refuses — GitHub's ubuntu runners create
+// user namespaces happily and then fail the remount, which the sandbox reports as exit 126.
+// Probing the real syscall is the only way a test can tell "unsupported" from "broken".
+func TestSandboxMountProbe(t *testing.T) {
+	if os.Getenv(sandboxProbeEnv) != "1" {
+		t.Skip("probe process, not a test")
+	}
+	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+		fmt.Fprintf(os.Stderr, "make mounts private: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// requireNamespaces skips when this host will not run a sandbox. Two things have to hold: the
+// kernel must allow the namespaces the worker clones, and a process inside them must be allowed
+// to make its mounts private. Some CI runners and hardened hosts pass the first and refuse the
+// second, so both are probed — otherwise every sandbox test fails for an environmental reason
+// instead of skipping.
 func requireNamespaces(t *testing.T) {
 	t.Helper()
 	if err := sandboxSupportErr(); err != nil {
 		t.Skipf("namespaces unavailable here: %v", err)
 	}
 	probe := exec.Command("/bin/true")
-	probe.SysProcAttr = &syscall.SysProcAttr{
+	probe.SysProcAttr = sandboxProbeProcAttr()
+	if err := probe.Run(); err != nil {
+		t.Skipf("cannot create namespaces here: %v", err)
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate test binary: %v", err)
+	}
+	mountProbe := exec.Command(self, "sandbox-mount-probe", "-test.run=TestSandboxMountProbe")
+	mountProbe.SysProcAttr = sandboxProbeProcAttr()
+	mountProbe.Env = append(os.Environ(), sandboxProbeEnv+"=1")
+	var stderr bytes.Buffer
+	mountProbe.Stderr = &stderr
+	if err := mountProbe.Run(); err != nil {
+		t.Skipf("cannot build a sandbox here (namespaces exist but mounts are refused): %v (%s)",
+			err, strings.TrimSpace(stderr.String()))
+	}
+}
+
+// sandboxProbeProcAttr is the clone set the worker uses, with the single-uid mapping a
+// non-root test process needs.
+func sandboxProbeProcAttr() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{
 		Cloneflags: syscall.CLONE_NEWNS | syscall.CLONE_NEWPID | syscall.CLONE_NEWIPC |
 			syscall.CLONE_NEWUTS | syscall.CLONE_NEWUSER,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Geteuid(), Size: 1}},
 		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getegid(), Size: 1}},
-	}
-	if err := probe.Run(); err != nil {
-		t.Skipf("cannot create namespaces here: %v", err)
 	}
 }
 

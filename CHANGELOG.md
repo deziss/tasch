@@ -77,6 +77,12 @@ a first-class member of a mixed fleet.
   rename the binary, so `tasch stop` on a healthy node reported a "stale pid file", deleted it, and
   stranded the process running. The name now matches `tasch` or `tasch` with a `-`/`_` suffix (any
   extension), which still rejects an unrelated process that reused the PID.
+- **Linux CI could not run the test suite.** Two tests failed on every GitHub ubuntu runner:
+  the sandbox tests treated a refused `mount --make-rprivate` as a broken sandbox instead of an
+  unsupported host (the skip probe checked namespace creation, which the runners allow, but not
+  the remount, which they deny), and the log-rotation test asserted a file mode that contradicted
+  the 0640 it creates. The sandbox tests now probe the real first mount step and skip when the
+  host refuses it; the rotation assertion checks the world bits, which is what it always meant.
 
 ## [v0.9.0] — 2026-09-08
 

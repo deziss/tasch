@@ -2,7 +2,8 @@
 
 ## Setup
 
-PREREQUISITES: Go 1.24+, `nfpm` (for packaging), `protoc` (for gRPC).
+PREREQUISITES: Go 1.26+ (the version in `go.mod`; gRPC and `x/net` require it), `nfpm` (for
+packaging), `protoc` (for gRPC).
 
 ```bash
 git clone https://github.com/deziss/tasch.git

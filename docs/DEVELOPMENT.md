@@ -165,7 +165,8 @@ Modify the `shouldCountAsFailure()` function in `master.go`. Currently excludes:
 
 ### Adding a new platform build target
 
-1. Update `build.sh` with the new `GOOS`/`GOARCH` combination
+1. Update `GOOS`/`GOARCH` combinations in **both** `build.sh` and `build.ps1` (and `Makefile`'s
+   `build-all`), then the matrix in `.github/workflows/ci.yml`
 2. Add a platform profiler file if needed with the appropriate `//go:build` tag
 3. Add `exec_<platform>.go` if command execution differs
 

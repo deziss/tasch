@@ -46,18 +46,24 @@ chmod +x build.sh && ./build.sh
 Download the latest release from GitHub and install via your package manager:
 ```bash
 # Debian/Ubuntu
-sudo dpkg -i tasch_0.9.0_amd64.deb
+sudo dpkg -i tasch_0.10.0_amd64.deb
 
 # RHEL/CentOS/Fedora
-sudo rpm -i tasch-0.9.0-1.x86_64.rpm
+sudo rpm -i tasch-0.10.0-1.x86_64.rpm
 ```
 After installation, the binary is at `/usr/bin/tasch`, and the configuration is at `/etc/tasch/config.yaml`.
 
 ### Docker
 ```bash
+# Published image (linux/amd64 and linux/arm64), from releases onward
+docker run -p 50051:50051 -p 9090:9090 -p 8080:8080 -v tasch-data:/var/lib/tasch \
+  ghcr.io/deziss/tasch:latest
+
+# Or build it yourself
 docker build -t tasch .
 docker run -p 50051:50051 -p 9090:9090 -p 8080:8080 -v tasch-data:/var/lib/tasch tasch
 ```
+Tags: `latest`, `vX.Y.Z`, `X.Y`. The image runs role `both`.
 Ships `configs/config.docker.yaml` at `/etc/tasch/config.yaml` — role `both`, HTTP API enabled
 on all interfaces inside the container. Mount your own config over it for anything past a
 single-node trial. To run Tasch and [Aerie](../aerie) together, see `aerie/docker-compose.yml`.
@@ -218,8 +224,8 @@ error: requirement "ad.os == \"freebsd\"" can never match: no node in the cluste
 | `ad.os` | string | `"linux"`, `"windows"`, `"darwin"` |
 | `ad.architecture` | string | `"amd64"`, `"arm64"` |
 | `ad.platform` | string | `"linux/amd64"` — `os` and `architecture` as one value |
-| `ad.os_family` | string | `"unix"` or `"windows"` — when a job just needs POSIX, not a specific OS |
-| `ad.os_product` | string | `"Windows Server 2022"`, `"Ubuntu"`, `"macOS"` |
+| `ad.os_family` | string | `linux`, `windows` or `darwin` — the OS family, independent of product/build |
+| `ad.os_product` | string | lowercased, hyphenated: `windows-server-2022-datacenter`, `ubuntu`, `macos` |
 | `ad.os_is_server` | bool | true on Windows Server and similar |
 | `ad.host_type` | string | `"vm_or_baremetal"` or `"container"` |
 

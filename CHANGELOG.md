@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [v0.10.0] — 2026-12-01
+
 Mostly Windows and cross-OS work. A Windows node used to run only as a foreground process with
 plaintext credentials, no inbound firewall rules, and no way to tell why it had not joined. It is now
 a first-class member of a mixed fleet.
@@ -44,11 +48,15 @@ a first-class member of a mixed fleet.
 - **`build.ps1`** cross-compiles with the same flags as `build.sh`, and CI gained a Windows job that
   runs the real test suite — the Job Object, exec and DPAPI tests had never run in CI before.
 
-- Docker: a `Dockerfile` (multi-stage, `make build`'s own flags reused so the image and the
+- **Docker.** A `Dockerfile` (multi-stage, `make build`'s own flags reused so the image and the
   bare-metal binary cannot drift) and `configs/config.docker.yaml`, a container-oriented default
   with the HTTP API enabled. Composed with Aerie's own Docker support via `aerie/docker-compose.yml`.
   Per-job `--cpus`/`--memory` enforcement still needs the systemd unit — a plain container has
   no cgroup delegation to give a job's children — see the Dockerfile's own note and SECURITY.md.
+  Releases publish the image to `ghcr.io/deziss/tasch` for linux/amd64 and linux/arm64, tagged
+  `latest`, `vX.Y.Z` and `X.Y`, plus a `docker load`-able `tasch-vX.Y.Z-docker-linux-amd64.tar`
+  release asset for hosts that cannot reach the registry. CI builds the image on every push so a
+  broken Dockerfile is caught before a release rather than during one.
 
 ### Changed
 

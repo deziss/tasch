@@ -31,6 +31,20 @@ Node: win-intel
     GPU 0: Intel Arc A770 (16384MB)
 ```
 
+`--groupby` summarises the fleet by one attribute — the way to check that the Windows pool you
+just onboarded actually joined before submitting `--os windows` jobs:
+
+```bash
+tasch nodes --groupby os         # or arch, platform, os_family, os_product, os_is_server
+```
+
+```
+windows/amd64 (1 node)
+  16 cores, 32 GB, 1 GPU
+linux/amd64   (4 nodes)
+  128 cores, 512 GB, 6 GPUs
+```
+
 ### `tasch jobs` — List Jobs
 
 ```bash
@@ -54,28 +68,51 @@ tasch jobs submit <cel_expression> <command> [flags]
 | `--user` | `-u` | anonymous | Fairshare tracking |
 | `--walltime` | `-w` | 0 | Max seconds (0 = unlimited) |
 | `--gpus` | | 0 | GPUs required |
+| `--cpus` | | 0 | CPU cores to reserve (0 = infer from the CEL requirement) |
+| `--memory` | | 0 | Memory to reserve in MB (0 = infer from the CEL requirement) |
+| `--os` | | | Pin the OS: `linux`, `windows`, `darwin` |
+| `--arch` | | | Pin the CPU architecture: `amd64`, `arm64` |
+| `--platform` | | | Shorthand for both: `windows/amd64`, `linux/arm64` |
 | `--env` | `-e` | | KEY=VALUE (repeatable) |
+| `--partition` | | default partition | Partition to run in |
+| `--account` | | your first account | Account to charge; must be one you belong to |
+| `--array` | | | Submit as an array: `"1-100"`, `"1-100%5"` (5 at a time), or `"1,4,7"` |
+| `--depends-on` | | | Job IDs that must finish first |
+| `--dependency-mode` | | `afterok` | Which outcome releases the job: `afterok`, `afterany`, `afternotok` |
+
+With two arguments the first is the CEL requirement and the second the command. With one argument it
+is the command, and any constraint comes from `--os`, `--arch` or `--platform`.
+
+A requirement no node can ever satisfy is **rejected at submit time**, with what the cluster actually
+has — no job sits in the queue waiting for hardware that does not exist:
+
+```
+$ tasch jobs submit --os freebsd -- "cmd"
+requirement "ad.os == \"freebsd\"" can never match: no node in the cluster satisfies it
+  os values: linux (4), windows (2), darwin (1)
+```
 
 Examples:
 ```bash
 # Any node with at least 1 CPU
 tasch jobs submit "ad.cpu_cores >= 1" "echo hello"
 
-# NVIDIA GPU job (Linux only)
+# NVIDIA GPU job
 tasch jobs submit --gpus=2 --walltime=3600 \
-  "ad.gpu_count >= 2 && ad.gpu_vendor == 'nvidia' && ad.os == 'linux'" \
+  "ad.gpu_count >= 2 && ad.gpu_vendor == 'nvidia'" \
   "python train.py"
 
 # AMD GPU job
 tasch jobs submit "ad.gpu_vendor == 'amd'" "python train.py"
 
 # Intel GPU job (Windows)
-tasch jobs submit "ad.gpu_vendor == 'intel' && ad.os == 'windows'" \
-  "my_oneapi_app.exe"
+tasch jobs submit "ad.gpu_vendor == 'intel' && ad.os == 'windows'" "my_oneapi_app.exe"
+
+# Pin to a platform without touching CEL
+tasch jobs submit --platform linux/arm64 "./my_arm_app"
 
 # Apple Metal job (macOS arm64)
-tasch jobs submit "ad.gpu_vendor == 'apple' && ad.architecture == 'arm64'" \
-  "./my_metal_app"
+tasch jobs submit --platform darwin/arm64 "./my_metal_app"
 
 # Multi-resource constraint: 8 cores + 16 GB RAM + NVIDIA
 tasch jobs submit \
@@ -160,6 +197,11 @@ b7e4d2f1   bob        3      walltime exceeded (300s)
 |----------|------|-------------|
 | `ad.os` | string | `linux`, `darwin`, `windows` |
 | `ad.architecture` | string | `amd64`, `arm64` |
+| `ad.platform` | string | `os/arch` in one field, e.g. `windows/amd64` |
+| `ad.os_family` | string | `linux`, `windows` or `darwin` |
+| `ad.os_product` | string | lowercased, hyphenated: `windows-server-2022-datacenter`, `ubuntu`, `macos` |
+| `ad.os_build` | string | OS build/version: Windows build number (`20348`), Linux release, macOS version |
+| `ad.os_is_server` | bool | true on Windows Server / domain controllers and similar server SKUs |
 | `ad.cpu_cores` | int | Logical CPU count |
 | `ad.total_memory_mb` | int | Total RAM in MB |
 | `ad.gpu_count` | int | Number of GPUs (0 if none) |
@@ -206,9 +248,9 @@ Failed jobs auto-retry up to `max_retries` (default 3) with exponential backoff.
 After receiving a job on its dispatch stream, a worker calls the `AcknowledgeStart` RPC. If the master receives no acknowledgement within 10 seconds, the job is automatically re-queued. This prevents silent job loss due to network issues.
 
 ### Persistence
-All jobs persisted to `tasch.db`.
-- **User-local**: `~/.tasch/tasch.db`
-- **System-wide**: `/var/lib/tasch/tasch.db`
+All jobs persisted to `tasch.db` in the state directory: `/var/lib/tasch` (Linux package
+install), `%ProgramData%\tasch` (Windows service), or `~/.tasch` for a user-local node.
+`TASCH_DATA_DIR` overrides it.
 
 Master restart restores queued jobs. Running jobs at crash time are marked FAILED.
 
@@ -216,23 +258,64 @@ Master restart restores queued jobs. Running jobs at crash time are marked FAILE
 
 ## System-wide Installation (Service)
 
-If installed via `.deb` or `.rpm`, Tasch can be managed as a systemd service.
+`tasch service` installs the node as a boot-start service on every supported OS: the service
+control manager on Windows, the hardened systemd unit on Linux.
 
-### Configuration
-The system configuration is located at `/etc/tasch/config.yaml`. The service runs as the `tasch` user.
-
-### Service Management
 ```bash
-sudo systemctl enable tasch
-sudo systemctl start tasch
-sudo systemctl status tasch
-sudo journalctl -u tasch -f  # Follow logs
+tasch service install     # Windows: requires an elevated prompt; Linux: sudo
+tasch service start
+tasch service status      # works unelevated; says where the log is
+tasch service stop        # drains running jobs first (drain_timeout)
+tasch service uninstall
 ```
 
-### Data and Logs
-- **Config**: `/etc/tasch/config.yaml`
-- **State/Database**: `/var/lib/tasch/tasch.db`
-- **Binary**: `/usr/bin/tasch`
+On Windows the service gets delayed auto-start, crash-recovery actions, and a preshutdown
+timeout derived from `drain_timeout`, so a reboot drains instead of killing jobs at the SCM's
+default 30 seconds. On Linux the unit ships with the cpu, memory and pids controller
+delegation, which is what makes per-job `--cpus`/`--memory` limits real.
+
+Paths differ by OS and install mode:
+
+| | Linux (package) | Windows (service) | user-local (any OS) |
+|---|---|---|---|
+| Config | `/etc/tasch/config.yaml` | `%ProgramData%\tasch\config.yaml` | `~/.tasch/config.yaml` |
+| State/DB | `/var/lib/tasch/` | `%ProgramData%\tasch\` | `~/.tasch/` |
+| Binary | `/usr/bin/tasch` | install location | `dist/bin/` |
+
+`TASCH_DATA_DIR` overrides the state directory everywhere.
+
+## Troubleshooting a Node
+
+```bash
+tasch doctor                       # DNS → gRPC port → gossip UDP → TLS → clock, in order
+tasch doctor --master 10.0.0.5:50051
+tasch doctor --json                # for deployment scripts
+```
+
+`doctor` exits non-zero with a distinct code per cause (1 config, 2 port blocked, 3 DNS,
+4 gossip, 5 TLS) and names the machine to fix — in a cross-OS cluster that is usually the
+master, not the node reporting the problem.
+
+```bash
+tasch firewall show                # the rules this node needs, changed nothing
+tasch firewall open                # apply them, scoped to the cluster subnet
+tasch firewall list / close
+```
+
+Rules are scoped to the cluster's subnet; an unscoped rule is refused without `--allow-any`,
+and the Public profile is never touched. Windows uses `New-NetFirewallRule`, Linux emits
+`firewall-cmd` rich rules; raw nftables/iptables hosts get the commands printed rather than
+have their rule sets edited underneath them.
+
+```bash
+tasch token set                    # store the master token (no echo); DPAPI-encrypted on Windows
+tasch token status                 # how it is stored — never the value
+tasch token clear
+```
+
+The token lives in the state directory, not in `config.yaml`; the config keeps only a
+reference such as `client_token: dpapi:master01`. A service running as a different account
+should use `TASCH_AUTH_TOKEN` in that account's environment instead.
 
 ---
 

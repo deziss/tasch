@@ -24,20 +24,32 @@ sudo cp bin/tasch /usr/local/bin/
 ### Cross-Platform Build
 ```bash
 chmod +x build.sh && ./build.sh
-# Outputs: dist/bin/tasch-linux-amd64, dist/bin/tasch-linux-arm64,
-#          dist/bin/tasch-windows-amd64.exe, dist/bin/tasch-windows-arm64.exe,
-#          dist/bin/tasch-darwin-amd64, dist/bin/tasch-darwin-arm64
+# Outputs: dist/bin/tasch-linux-amd64, tasch-linux-arm64, tasch-windows-amd64.exe,
+#          tasch-windows-arm64.exe, tasch-darwin-amd64, tasch-darwin-arm64 + SHA256SUMS
 ```
+On Windows, `.\build.ps1` produces the same artifacts with the same flags (`-SkipTests`,
+`-Only windows/amd64` also supported).
 
 ### From Package (.deb / .rpm)
 ```bash
 # Debian/Ubuntu
-sudo dpkg -i tasch_0.9.0_amd64.deb
+sudo dpkg -i tasch_0.10.0_amd64.deb
 
 # RHEL/CentOS/Fedora
-sudo rpm -i tasch-0.9.0-1.x86_64.rpm
+sudo rpm -i tasch-0.10.0-1.x86_64.rpm
 ```
 Binary at `/usr/bin/tasch`, config at `/etc/tasch/config.yaml`.
+
+### Docker
+```bash
+docker run -d --name tasch -p 50051:50051 -p 9090:9090 -p 8080:8080 \
+  -v tasch-data:/var/lib/tasch ghcr.io/deziss/tasch:latest
+```
+Published for `linux/amd64` and `linux/arm64`, tagged `latest`, `vX.Y.Z` and `X.Y`. The image
+runs role `both` with `configs/config.docker.yaml`; mount your own `/etc/tasch/config.yaml` for
+anything beyond a single-node trial. Per-job `--cpus`/`--memory` enforcement needs the systemd
+unit (or `--privileged` + cgroup delegation) — a plain container has no cgroup delegation to hand
+a job's children.
 
 ## Setup
 
@@ -255,13 +267,16 @@ certificate; putting the dispatch channel on the browser-facing endpoint would w
 user token from "can submit jobs" to "can read every node's work, environment variables
 included".
 
-## GPU Detection
+## Supported Platforms and GPU Vendors
 
 | Platform | GPU Vendors Detected | Detection Method |
 |----------|---------------------|-----------------|
 | Linux (amd64/arm64) | NVIDIA, AMD, Jetson Tegra | `nvidia-smi`, `rocm-smi`, sysfs |
 | Windows (amd64/arm64) | NVIDIA, AMD, Intel, Qualcomm Adreno | WMI `Win32_VideoController`, `nvidia-smi.exe` |
 | macOS (amd64/arm64) | Apple Metal, AMD eGPU | `system_profiler SPDisplaysDataType`, `sysctl` |
+
+For how NVIDIA detection actually works (MIG, live free memory, utilisation) see
+[GPU Detection](#gpu-detection) below.
 
 GPU vendor env vars auto-injected at dispatch:
 

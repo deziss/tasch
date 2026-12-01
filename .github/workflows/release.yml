@@ -7,10 +7,16 @@ on:
 
 permissions:
   contents: write
+  packages: write   # push the container image to ghcr.io
   id-token: write   # required for keyless cosign signing
 
 env:
-  GO_VERSION: "1.25.13"
+  # Must be >= the `go` directive in go.mod (1.26.0). grpc v1.85.0, golang.org/x/net and
+  # prometheus/common all require 1.26, so an older pin cannot compile this module. Tracks the
+  # newest patch release of that minor, the same value ci.yml uses: a pinned old patch is how a
+  # workflow drifted behind go.mod once before, and nobody noticed until the build failed.
+  GO_VERSION: "1.26.11"
+  REGISTRY: ghcr.io
 
 jobs:
   release:
@@ -31,6 +37,14 @@ jobs:
           go vet ./...
           go test ./... -race
 
+      # Exposed as outputs so the Docker build args get them without re-reading VERSION or
+      # depending on the webhook payload (head_commit is absent for some tag pushes).
+      - name: Resolve the version
+        id: ver
+        run: |
+          echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Check the tag matches the VERSION file
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -48,6 +62,74 @@ jobs:
         run: |
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
           make package
+
+      # --- Container image -------------------------------------------------
+      # Published to ghcr.io for the two architectures a scheduler is actually deployed on.
+      # Built from the Dockerfile unmodified, so what ships is what `docker build .` produces.
+      #
+      # Everything here is skipped on workflow_dispatch, which has no semver ref: metadata-action
+      # derives its tags from the ref, so a manual run would tag an unreleased tree `latest` and
+      # overwrite a real release. The image a dispatch run wants is the CI job's.
+      - uses: docker/setup-qemu-action@v3
+        if: startsWith(github.ref, 'refs/tags/v')
+
+      - uses: docker/setup-buildx-action@v3
+        if: startsWith(github.ref, 'refs/tags/v')
+
+      - uses: docker/login-action@v3
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Tags: 0.10.0, 0.10, and latest. "latest" is suppressed for pre-releases (v0.11.0-rc1).
+      - name: Docker metadata
+        if: startsWith(github.ref, 'refs/tags/v')
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - uses: docker/build-push-action@v6
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.ver.outputs.date }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # A loadable image file as a release asset, for a host that cannot reach ghcr.io or that
+      # wants to verify this exact release offline: `docker load -i` the tar.
+      #
+      # Single-arch on purpose — Docker's own tar format carries one platform, and amd64 is the one
+      # such a host needs; the multi-arch image is the registry's job. Built *before* the checksum
+      # step below so the tar is covered by SHA256SUMS and by the cosign signature over it.
+      - name: Save the image as a release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          platforms: linux/amd64
+          tags: ${{ env.REGISTRY }}/${{ github.repository }}:${{ steps.ver.outputs.version }}
+          outputs: type=docker,dest=dist/tasch-${{ github.ref_name }}-docker-linux-amd64.tar
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.ver.outputs.date }}
+          cache-from: type=gha
 
       - name: Checksums
         run: |
@@ -67,13 +149,32 @@ jobs:
           go install github.com/anchore/syft/cmd/syft@latest
           syft . -o spdx-json=dist/sbom.spdx.json
 
+      # The release's description is this version's CHANGELOG section, so the notes and the
+      # changelog cannot drift apart.
+      - name: Release notes body
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          awk -v tag="$GITHUB_REF_NAME" '
+            $0 ~ "^## \\[" tag "\\]" { p = 1; next }
+            /^## \[/ { if (p) exit }
+            p
+          ' CHANGELOG.md > release-body.md
+          if [ ! -s release-body.md ]; then
+            echo "::warning::CHANGELOG.md has no section for $GITHUB_REF_NAME"
+            echo "See CHANGELOG.md for the full history." > release-body.md
+          fi
+          head -5 release-body.md
+
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
+          name: Tasch ${{ github.ref_name }}
+          body_path: release-body.md
           files: |
             dist/bin/*
             dist/*.deb
             dist/*.rpm
+            dist/*.tar
             dist/SHA256SUMS
             dist/SHA256SUMS.sig
             dist/SHA256SUMS.pem

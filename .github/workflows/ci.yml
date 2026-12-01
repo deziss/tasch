@@ -180,6 +180,27 @@ jobs:
           CGO_ENABLED: "0"
         run: go build -trimpath ./...
 
+  # The image is a release artifact, and until now nothing built it before a tag did. The
+  # Dockerfile's builder stage is where a base-image or go.mod mismatch shows up.
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          platforms: linux/amd64
+          tags: tasch:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke
+        run: |
+          docker run --rm tasch:ci version
+
   vulncheck:
     name: govulncheck
     runs-on: ubuntu-latest

@@ -31,6 +31,7 @@ import (
 	"github.com/deziss/tasch/pkg/discovery"
 	"github.com/deziss/tasch/pkg/matchmaker"
 	"github.com/deziss/tasch/pkg/scheduler"
+	"github.com/deziss/tasch/pkg/workspace"
 	"github.com/google/uuid"
 	"github.com/hashicorp/memberlist"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -2779,9 +2780,23 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 	}
 	authenticator.OnFailure = func(reason string) { authFailuresTotal.WithLabelValues(reason).Inc() }
 
+	var wsMgr *workspace.Manager
+	if cfg.Workspace.Enabled {
+		wsMgr, err = newWorkspaceManager(cfg, db)
+		if err != nil {
+			shutdownCancel()
+			_ = disc.Shutdown()
+			bus.Close()
+			cleanDB()
+			return nil, fmt.Errorf("workspace manager: %w", err)
+		}
+		interval := time.Duration(cfg.Workspace.CleanupIntervalSeconds) * time.Second
+		go wsMgr.RunReaper(shutdownCtx, interval)
+	}
+
 	// The HTTP API serves the same service to browsers and to anything preferring JSON. It is
 	// started after the authenticator exists, because it enforces exactly the same tokens.
-	apiServer := startHTTPAPI(srv, cfg, authenticator)
+	apiServer := startHTTPAPI(srv, cfg, authenticator, wsMgr)
 	if !authenticator.Enabled() {
 		slog.Warn("authentication is disabled: any host that can reach the gRPC port can run "+
 			"arbitrary commands on every worker; set auth.enabled in the config",

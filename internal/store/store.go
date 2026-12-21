@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	"github.com/deziss/tasch/pkg/scheduler"
+	"github.com/deziss/tasch/pkg/workspace"
 	bolt "go.etcd.io/bbolt"
 	bolterrors "go.etcd.io/bbolt/errors"
 )
@@ -22,6 +23,8 @@ var (
 	bucketMeta         = []byte("meta")
 	bucketCordons      = []byte("cordons")
 	bucketReservations = []byte("reservations")
+	bucketWorkspaces   = []byte("workspaces")
+	bucketUserEnv      = []byte("workspace_user_env")
 )
 
 // SchemaVersion is the on-disk format this build writes.
@@ -56,7 +59,7 @@ func Open(path string) (*Store, error) {
 
 	// Create buckets and establish the schema version.
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bucketJobs, bucketGroups, bucketFairshare, bucketDeadLetters, bucketMeta, bucketCordons, bucketReservations} {
+		for _, b := range [][]byte{bucketJobs, bucketGroups, bucketFairshare, bucketDeadLetters, bucketMeta, bucketCordons, bucketReservations, bucketWorkspaces, bucketUserEnv} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -383,6 +386,79 @@ func (s *Store) LoadReservations() (map[string][]byte, error) {
 			data := make([]byte, len(v))
 			copy(data, v)
 			out[string(k)] = data
+			return nil
+		})
+	})
+	return out, err
+}
+
+// --- Workspaces ---
+
+// SaveWorkspace persists a workspace record by ID.
+func (s *Store) SaveWorkspace(ws *workspace.Workspace) error {
+	data, err := json.Marshal(ws)
+	if err != nil {
+		return fmt.Errorf("marshal workspace: %w", err)
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketWorkspaces).Put([]byte(ws.ID), data)
+	})
+}
+
+// DeleteWorkspace removes a workspace record by ID.
+func (s *Store) DeleteWorkspace(id string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketWorkspaces).Delete([]byte(id))
+	})
+}
+
+// LoadWorkspaces returns all persisted workspaces.
+func (s *Store) LoadWorkspaces() ([]*workspace.Workspace, error) {
+	var out []*workspace.Workspace
+	err := s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketWorkspaces)
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(k, v []byte) error {
+			var ws workspace.Workspace
+			if err := json.Unmarshal(v, &ws); err != nil {
+				log.Printf("store: skipping corrupt workspace record %q: %v", k, err)
+				return nil
+			}
+			out = append(out, &ws)
+			return nil
+		})
+	})
+	return out, err
+}
+
+// SaveUserEnv persists per-user workspace environment variables.
+func (s *Store) SaveUserEnv(owner string, env map[string]string) error {
+	data, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("marshal user env: %w", err)
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketUserEnv).Put([]byte(owner), data)
+	})
+}
+
+// LoadUserEnv reads all persisted per-user workspace environment configurations.
+func (s *Store) LoadUserEnv() (map[string]map[string]string, error) {
+	out := make(map[string]map[string]string)
+	err := s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketUserEnv)
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(k, v []byte) error {
+			var env map[string]string
+			if err := json.Unmarshal(v, &env); err != nil {
+				log.Printf("store: skipping corrupt user env %q: %v", k, err)
+				return nil
+			}
+			out[string(k)] = env
 			return nil
 		})
 	})

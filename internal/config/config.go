@@ -97,6 +97,43 @@ type Config struct {
 	// API serves the same scheduler service over HTTP, for browsers and for anything that
 	// would rather send JSON than speak gRPC.
 	API APIConfig `yaml:"api"`
+
+	// Workspace configures interactive container-based workspaces (image catalog, persistent
+	// home directories, JupyterLab/VS Code lifecycle, per-user env, and TTL/idle cleanup).
+	Workspace WorkspaceConfig `yaml:"workspace"`
+}
+
+// WorkspaceConfig configures the workspace provisioning and lifecycle subsystem.
+type WorkspaceConfig struct {
+	Enabled                   bool                        `yaml:"enabled"`
+	DockerBinary              string                      `yaml:"docker_binary"`
+	HomeBaseDir               string                      `yaml:"home_base_dir"`
+	DefaultImage              string                      `yaml:"default_image"`
+	AllowCustomImages         bool                        `yaml:"allow_custom_images"`
+	Images                    []WorkspaceImageConfig      `yaml:"images"`
+	DefaultTTLSeconds         int                         `yaml:"default_ttl_seconds"`
+	DefaultIdleTimeoutSeconds int                         `yaml:"default_idle_timeout_seconds"`
+	CleanupIntervalSeconds    int                         `yaml:"cleanup_interval_seconds"`
+	HostAddress               string                      `yaml:"host_address"`
+	JupyterPortStart          int                         `yaml:"jupyter_port_start"`
+	JupyterPortEnd            int                         `yaml:"jupyter_port_end"`
+	VSCodePortStart           int                         `yaml:"vscode_port_start"`
+	VSCodePortEnd             int                         `yaml:"vscode_port_end"`
+	DefaultEnv                map[string]string           `yaml:"default_env"`
+	UserEnv                   map[string]map[string]string `yaml:"user_env"`
+}
+
+// WorkspaceImageConfig describes an allowed Docker image in the workspace catalog.
+type WorkspaceImageConfig struct {
+	Name            string            `yaml:"name"`
+	DockerImage     string            `yaml:"docker_image"`
+	Description     string            `yaml:"description"`
+	DefaultGPUs     int               `yaml:"default_gpus"`
+	DefaultCPUs     int               `yaml:"default_cpus"`
+	DefaultMemoryMB int64             `yaml:"default_memory_mb"`
+	SupportsJupyter bool              `yaml:"supports_jupyter"`
+	SupportsVSCode  bool              `yaml:"supports_vscode"`
+	DefaultEnv      map[string]string `yaml:"default_env"`
 }
 
 // APIConfig serves the scheduler API over HTTP as well as gRPC.
@@ -464,6 +501,20 @@ func DefaultConfig() *Config {
 		API: APIConfig{
 			Enabled: false,
 			Bind:    "127.0.0.1:8080",
+		},
+		Workspace: WorkspaceConfig{
+			Enabled:                   false,
+			DockerBinary:              "docker",
+			DefaultImage:              "base",
+			AllowCustomImages:         false,
+			DefaultTTLSeconds:         86400,
+			DefaultIdleTimeoutSeconds: 7200,
+			CleanupIntervalSeconds:    60,
+			HostAddress:               "127.0.0.1",
+			JupyterPortStart:          8888,
+			JupyterPortEnd:            8988,
+			VSCodePortStart:           8443,
+			VSCodePortEnd:             8543,
 		},
 		Preemption: PreemptionConfig{
 			// Off, because it throws away work in progress. The numbers are the defaults that

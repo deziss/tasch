@@ -13,6 +13,7 @@ import (
 	"github.com/deziss/tasch/api/v1/v1connect"
 	"github.com/deziss/tasch/internal/auth"
 	"github.com/deziss/tasch/internal/config"
+	"github.com/deziss/tasch/pkg/workspace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -37,17 +38,22 @@ type connectAPI struct {
 }
 
 // startHTTPAPI serves the scheduler API over HTTP, returning nil when it is not enabled.
-func startHTTPAPI(srv *schedulerServer, cfg *config.Config, authn *auth.Authenticator) *http.Server {
-	if !cfg.API.Enabled {
+func startHTTPAPI(srv *schedulerServer, cfg *config.Config, authn *auth.Authenticator, wsMgr *workspace.Manager) *http.Server {
+	if !cfg.API.Enabled && wsMgr == nil {
 		return nil
 	}
 
 	mux := http.NewServeMux()
-	path, handler := v1connect.NewSchedulerServiceHandler(
-		&connectAPI{srv: srv},
-		connect.WithInterceptors(connectAuthInterceptor(authn)),
-	)
-	mux.Handle(path, handler)
+	if cfg.API.Enabled {
+		path, handler := v1connect.NewSchedulerServiceHandler(
+			&connectAPI{srv: srv},
+			connect.WithInterceptors(connectAuthInterceptor(authn)),
+		)
+		mux.Handle(path, handler)
+	}
+	if wsMgr != nil {
+		registerWorkspaceRoutes(mux, wsMgr, authn)
+	}
 
 	root := withCORS(cfg.API.CORSOrigins, mux)
 

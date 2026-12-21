@@ -49,6 +49,7 @@ Get started:
 	rootCmd.AddCommand(cli.NodesCmd(loadConfig))
 	rootCmd.AddCommand(cli.JobsCmd(loadConfig))
 	rootCmd.AddCommand(cli.ReserveCmd(loadConfig))
+	rootCmd.AddCommand(cli.WorkspaceCmd(loadConfig))
 	rootCmd.AddCommand(clusterCmd(loadConfig))
 	rootCmd.AddCommand(doctorCmd(loadConfig))
 	rootCmd.AddCommand(firewallCmd(loadConfig))

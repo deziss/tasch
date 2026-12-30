@@ -283,7 +283,7 @@ func mcpLogLines(entries []*pb.LogMessage) ([]map[string]any, bool) {
 	var newestFirst []map[string]any
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
-		msg := e.GetMessage()
+		msg := maskCredentials(e.GetMessage())
 		if len(msg) > mcpMaxLineBytes {
 			msg = msg[:mcpMaxLineBytes]
 			for !utf8.ValidString(msg) {
@@ -389,7 +389,17 @@ func mcpTools(be mcpBackend, authn *auth.Authenticator) []mcpTool {
 					if err != nil {
 						return nil, err
 					}
-					return protoObject(resp)
+					obj, err := protoObject(resp)
+					if err != nil {
+						return nil, err
+					}
+					jobs, _ := obj["jobs"].([]any)
+					for _, j := range jobs {
+						if job, ok := j.(map[string]any); ok {
+							maskJob(job)
+						}
+					}
+					return obj, nil
 				})
 			}),
 		},
@@ -410,6 +420,7 @@ func mcpTools(be mcpBackend, authn *auth.Authenticator) []mcpTool {
 					if err != nil {
 						return nil, err
 					}
+					maskJob(obj)
 					delete(obj, "output")
 					obj["outputOmitted"] = "job output is not included here; read it with tail_job_logs"
 					return obj, nil

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [v0.11.0] — 2026-12-30
+
 ### Added
 
 - **MCP endpoint at `POST /mcp`** on the HTTP API, for agent hosts that use an API key as the bearer
@@ -10,6 +12,11 @@
   for, so policy, job ownership and the worker-role refusal are the gRPC ones. Read tools:
   `cluster_status`, `list_nodes`, `list_jobs`, `get_job`, `tail_job_logs` (capped, marked untrusted),
   `list_reservations`. `cancel_job` is listed only with `api.mcp_writes: true`. There is no submit tool.
+  Recognisable passwords and tokens are hidden in job commands and log lines.
+
+### Security
+
+- Releases are built with Go 1.26.12, which fixes standard-library vulnerabilities in 1.26.11.
 
 ## [v0.10.0] — 2026-12-01
 

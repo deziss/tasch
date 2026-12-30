@@ -16,7 +16,7 @@ env:
   # known standard-library vulnerabilities that govulncheck reports against this code. Building
   # with the *floor* minor rather than the newest one also catches accidental use of newer APIs
   # that the `go 1.26.0` directive would reject in a user's build.
-  GO_VERSION: "1.26.11"
+  GO_VERSION: "1.26.12"
 
 jobs:
   # The Windows-specific code is where this project's behaviour diverges most from its Linux host:

@@ -15,7 +15,7 @@ env:
   # prometheus/common all require 1.26, so an older pin cannot compile this module. Tracks the
   # newest patch release of that minor, the same value ci.yml uses: a pinned old patch is how a
   # workflow drifted behind go.mod once before, and nobody noticed until the build failed.
-  GO_VERSION: "1.26.11"
+  GO_VERSION: "1.26.12"
   REGISTRY: ghcr.io
 
 jobs:

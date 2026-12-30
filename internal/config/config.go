@@ -124,6 +124,15 @@ type APIConfig struct {
 	// TLS reuses the main TLS settings when set; otherwise the endpoint is plaintext and must
 	// be kept on loopback or behind a reverse proxy that terminates TLS.
 	TLS bool `yaml:"tls"`
+
+	// MCP serves a Model Context Protocol endpoint at /mcp on this listener, for agent hosts
+	// that authenticate with an API key (a principal's token). Off by default. It is served
+	// only when auth.enabled is true. Over a network it sends the key on every request, so
+	// set tls or keep the listener on loopback behind a TLS-terminating proxy.
+	MCP bool `yaml:"mcp"`
+
+	// MCPWrites lets the MCP endpoint cancel jobs. Off by default. The endpoint never submits.
+	MCPWrites bool `yaml:"mcp_writes"`
 }
 
 // PreemptionConfig controls whether an urgent job may evict running work to get a node.

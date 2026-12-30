@@ -2,7 +2,14 @@
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **MCP endpoint at `POST /mcp`** on the HTTP API, for agent hosts that use an API key as the bearer
+  token. Streamable HTTP, stateless, built on the official Go SDK. Off unless `api.enabled`,
+  `api.mcp: true` and `auth.enabled` are all set. Each tool checks the caller under the RPC it stands
+  for, so policy, job ownership and the worker-role refusal are the gRPC ones. Read tools:
+  `cluster_status`, `list_nodes`, `list_jobs`, `get_job`, `tail_job_logs` (capped, marked untrusted),
+  `list_reservations`. `cancel_job` is listed only with `api.mcp_writes: true`. There is no submit tool.
 
 ## [v0.10.0] — 2026-12-01
 

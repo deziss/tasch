@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
-## [v0.11.2] — unreleased
+## [v0.11.2] — 2027-01-02
 
-Jobs that Tasch has confirmed are no longer lost when the master crashes or its disk fills up.
+Jobs that Tasch has confirmed are no longer lost when the master crashes or its disk fills up, and the
+known ways around its own protections are closed. Read "Changed" before upgrading. There is no separate
+v0.11.1 release: this version includes it.
 
 ### Changed — may need action
 
@@ -23,36 +25,6 @@ Jobs that Tasch has confirmed are no longer lost when the master crashes or its 
   that was cancelled or given to another one meanwhile. Such jobs used to go on running unnoticed.
 - **Upgrade all masters of a multi-master cluster together.** Older ones do not know the new retry
   command.
-
-### Fixed
-
-- The master confirmed jobs before saving them. Under load, a crash lost up to the last 1,000 confirmed
-  jobs, and with a full disk every job.
-- Waiting retries were forgotten by a restart and could not be cancelled, and jobs depending on them
-  were failed too early.
-- After a restart, a job meant to run only if another succeeded also ran if that one had failed.
-- Arrays and distributed jobs could be half saved.
-- A dispatch could be forgotten by a crash and its attempt number used again for another worker.
-- A late worker could take back a job that was already running elsewhere, and a worker leaving the
-  cluster could fail a job that was waiting for its retry, which could block the queue.
-- Lowering `max_queue_size` dropped saved jobs at the next start.
-- A job could still start after its cancel was confirmed, if the cancel came while it was being
-  dispatched.
-- After the master had been away for about a minute, workers never found it again and had to be
-  restarted. They now return by themselves, and at once after a short restart.
-- A distributed job that lost a rank before it started, or was interrupted by a restart, could leave
-  other ranks queued for ever.
-- A master crash during a preemption could end the preempted job instead of delaying it.
-- When a job was retried on a worker where its previous attempt was still ending, that attempt's
-  cleanup deleted the new one's working directory and made it impossible to cancel.
-- Of several cordons or reservations made at the same moment, some could be forgotten by a restart.
-
-## [v0.11.1] — unreleased
-
-Closes the known ways around Tasch's own protections. Read "Changed" before upgrading.
-
-### Changed — may need action
-
 - **Unknown configuration keys stop the start.** A config that failed to load used to be replaced by
   the defaults, which have authentication off. Run `tasch config validate` first.
 - **Jobs no longer inherit the worker's environment**, which could include its token. They get `PATH`,
@@ -81,6 +53,26 @@ Closes the known ways around Tasch's own protections. Read "Changed" before upgr
 
 ### Fixed
 
+- The master confirmed jobs before saving them. Under load, a crash lost up to the last 1,000 confirmed
+  jobs, and with a full disk every job.
+- Waiting retries were forgotten by a restart and could not be cancelled, and jobs depending on them
+  were failed too early.
+- After a restart, a job meant to run only if another succeeded also ran if that one had failed.
+- Arrays and distributed jobs could be half saved.
+- A dispatch could be forgotten by a crash and its attempt number used again for another worker.
+- A late worker could take back a job that was already running elsewhere, and a worker leaving the
+  cluster could fail a job that was waiting for its retry, which could block the queue.
+- Lowering `max_queue_size` dropped saved jobs at the next start.
+- A job could still start after its cancel was confirmed, if the cancel came while it was being
+  dispatched.
+- After the master had been away for about a minute, workers never found it again and had to be
+  restarted. They now return by themselves, and at once after a short restart.
+- A distributed job that lost a rank before it started, or was interrupted by a restart, could leave
+  other ranks queued for ever.
+- A master crash during a preemption could end the preempted job instead of delaying it.
+- When a job was retried on a worker where its previous attempt was still ending, that attempt's
+  cleanup deleted the new one's working directory and made it impossible to cancel.
+- Of several cordons or reservations made at the same moment, some could be forgotten by a restart.
 - A negative GPU count crashed the master. Invalid resources are now refused, and a panic in one
   request no longer ends the process.
 - The packaged systemd unit prevented resource limits from being applied and made every sandboxed job

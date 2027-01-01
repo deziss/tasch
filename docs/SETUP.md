@@ -154,7 +154,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tasch
 ```
 
-If you copied the unit from a version before v0.11.1, replace it: its hardening settings stopped
+If you copied the unit from a version before v0.11.2, replace it: its hardening settings stopped
 resource limits and sandboxed jobs from working. Packages update it for you.
 
 ### Windows service

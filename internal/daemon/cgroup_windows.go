@@ -29,9 +29,9 @@ import (
 //   - There is no per-job process table, so the process ceiling is a creation-time refusal.
 
 const (
-	cpuRateControlEnable   = 0x00000001
-	cpuRateControlHardCap  = 0x00000004
-	jobObjectCPURateMaxPct = 100
+	cpuRateControlEnable  = 0x00000001
+	cpuRateControlHardCap = 0x00000004
+	cpuRateWholeMachine   = 10000 // CpuRate counts hundredths of a percent
 
 	// jobObjectBasicProcessIDList is the JOBINFOCLASS value for the job's member list. x/sys does
 	// not name it.
@@ -174,19 +174,13 @@ func (c *jobCgroup) applyCPUCap(cpus int) {
 	if cores < 1 {
 		cores = 1
 	}
-	pct := (cpus * 100) / cores
-	switch {
-	case pct > jobObjectCPURateMaxPct:
-		// Reserving more cores than the machine has is how gang peers describe a shared
-		// allocation; 100% is the only meaningful ceiling.
-		pct = jobObjectCPURateMaxPct
-	case pct < 1:
-		pct = 1
-	}
+	// Reserving more cores than the machine has is how gang peers describe a shared allocation;
+	// 100% is the only meaningful ceiling. 0 is not a valid rate.
+	maxRate := min(max(cpus*cpuRateWholeMachine/cores, 1), cpuRateWholeMachine)
 
 	rate := jobObjectCPURateControlInformation{
 		ControlFlags: cpuRateControlEnable | cpuRateControlHardCap,
-		MaxCPURate:   uint32(pct),
+		MaxCPURate:   uint32(maxRate),
 	}
 	_, err := windows.SetInformationJobObject(c.job, windows.JobObjectCpuRateControlInformation,
 		uintptr(unsafe.Pointer(&rate)), uint32(unsafe.Sizeof(rate)))
@@ -194,6 +188,7 @@ func (c *jobCgroup) applyCPUCap(cpus int) {
 		c.limits = append(c.limits, fmt.Sprintf("cpu<=unthrottled (%v)", err))
 		return
 	}
+	pct := max(maxRate/100, 1)
 	c.cpuCapPct = uint32(pct)
 	c.limits = append(c.limits, fmt.Sprintf("cpu<=%d%%", pct))
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -339,6 +340,15 @@ func TestJobObjectCPUCapIsApplied(t *testing.T) {
 
 	if cg.cpuCapPct < 1 || cg.cpuCapPct > 100 {
 		t.Fatalf("cpuCapPct = %d, want a percentage between 1 and 100", cg.cpuCapPct)
+	}
+	// Ask Windows what it enforces: a rate 100 times too low looks fine in cpuCapPct.
+	var rate jobObjectCPURateControlInformation
+	if err := windows.QueryInformationJobObject(cg.job, windows.JobObjectCpuRateControlInformation,
+		uintptr(unsafe.Pointer(&rate)), uint32(unsafe.Sizeof(rate)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := uint32(10000 / runtime.NumCPU()); rate.MaxCPURate != want {
+		t.Errorf("one core of %d is a rate of %d per 10000, want %d", runtime.NumCPU(), rate.MaxCPURate, want)
 	}
 	if desc := cg.limitsDescription(); !strings.Contains(desc, "cpu<=") {
 		t.Fatalf("limitsDescription() = %q, want it to mention the CPU cap", desc)

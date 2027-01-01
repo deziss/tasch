@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 )
 
 // WriteFile replaces path with a protected copy of data: DPAPI for the current account on Windows,
@@ -35,6 +36,11 @@ func WriteFile(path string, data []byte) error {
 	}
 	if err == nil {
 		err = os.Rename(f.Name(), path)
+		// Windows refuses while another process is reading the old file, which takes a moment at most.
+		for i := 0; err != nil && runtime.GOOS == "windows" && i < 20; i++ {
+			time.Sleep(10 * time.Millisecond)
+			err = os.Rename(f.Name(), path)
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("cannot write %s: %w", path, err)

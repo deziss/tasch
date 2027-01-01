@@ -1,8 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -646,7 +649,11 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("cannot read config %s: %w", path, err)
 	}
 	cfg := DefaultConfig()
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	// Unknown keys are errors. A misspelled key used to be dropped silently, and because every
+	// security setting is off by default, a typo under `auth` ran the cluster without any.
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) { // EOF: an empty file
 		return nil, fmt.Errorf("invalid config %s: %w", path, err)
 	}
 	// Canonicalise the node name once, here, rather than at each use. Every consumer — the
@@ -817,6 +824,10 @@ func (c *Config) Validate() error {
 		}
 		if _, _, err := net.SplitHostPort(c.API.Bind); err != nil {
 			return fmt.Errorf("api.bind must be host:port (got %q): %w", c.API.Bind, err)
+		}
+		if c.API.TLS && !c.TLS.Enabled {
+			return fmt.Errorf("api.tls requires tls.enabled with tls.cert_file and tls.key_file; " +
+				"without them the HTTP API would serve tokens in cleartext")
 		}
 		for _, origin := range c.API.CORSOrigins {
 			if origin == "*" {

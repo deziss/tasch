@@ -98,7 +98,7 @@ delete job history or the replicated log.`,
 		Use:   "stop",
 		Short: "Stop the service, letting running jobs finish",
 		Run: func(cmd *cobra.Command, args []string) {
-			cfg := loadCfg()
+			cfg := loadConfigForStop()
 			if err := daemon.StopService(daemon.ServiceName(), serviceWaitSeconds(cfg)); err != nil {
 				log.Fatalf("%v", err)
 			}

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
@@ -63,14 +65,41 @@ Get started:
 	}
 }
 
-func loadConfig() *config.Config {
-	cfg, err := config.LoadConfig(configPath)
-	if err != nil {
-		// If no config exists, use defaults (allows `tasch jobs --config` override)
+// readConfig loads the config at path, or the defaults when there is no such file. found says
+// which. Any other failure is an error: falling back to the defaults for a file that exists but
+// does not load would replace the operator's settings with ones that have authentication off.
+func readConfig(path string) (cfg *config.Config, found bool, err error) {
+	cfg, err = config.LoadConfig(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		cfg = config.DefaultConfig()
+	case err != nil:
+		return nil, false, err
+	default:
+		found = true
 	}
 	if err := cfg.ApplyEnvOverrides(); err != nil {
-		log.Fatalf("Invalid environment override: %v", err)
+		return nil, found, fmt.Errorf("invalid environment override: %w", err)
+	}
+	return cfg, found, nil
+}
+
+func loadConfig() *config.Config {
+	cfg, _, err := readConfig(configPath)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	return cfg
+}
+
+// loadConfigForStop is loadConfig for commands that must work on a node whose config has since
+// been broken. They need the file only for the drain timeout, and refusing to stop a running node
+// because of a typo would leave the operator to kill it, losing the drain altogether.
+func loadConfigForStop() *config.Config {
+	cfg, _, err := readConfig(configPath)
+	if err != nil {
+		cfg = config.DefaultConfig()
+		log.Printf("Warning: %v; using the default drain timeout of %ds", err, cfg.DrainTimeout)
 	}
 	return cfg
 }
@@ -131,9 +160,11 @@ func startCmd() *cobra.Command {
 			"drain_timeout. When started by a service manager, which offers no console to signal,\n" +
 			"the node hands its lifecycle over to the service manager instead.",
 		Run: func(cmd *cobra.Command, args []string) {
-			cfg := loadConfig()
-
-			if _, err := os.Stat(configPath); os.IsNotExist(err) {
+			cfg, found, err := readConfig(configPath)
+			if err != nil {
+				log.Fatalf("%v", err)
+			}
+			if !found {
 				fmt.Println("No config found. Run 'tasch setup' first.")
 				os.Exit(1)
 			}
@@ -142,6 +173,12 @@ func startCmd() *cobra.Command {
 			// starts, so every daemon event - including memberlist's and gRPC's, which use the
 			// standard log package - lands in one parseable stream.
 			logDest := setupLogging(cfg)
+
+			// Checked before the service branch, so a service refuses the same configs a
+			// foreground start does. The log file is already open, so the reason is recorded.
+			if err := cfg.Validate(); err != nil {
+				log.Fatalf("Invalid configuration: %v", err)
+			}
 
 			// Started by the service control manager: from here the SCM drives start and stop.
 			if daemon.RunningAsService() {
@@ -161,10 +198,6 @@ func startCmd() *cobra.Command {
 			} else if pid != 0 {
 				fmt.Printf("Removing stale PID file for dead process %d.\n", pid)
 				daemon.RemovePID()
-			}
-
-			if err := cfg.Validate(); err != nil {
-				log.Fatalf("Invalid configuration: %v", err)
 			}
 
 			n, err := boot(cfg)
@@ -194,7 +227,7 @@ func stopCmd() *cobra.Command {
 		Use:   "stop",
 		Short: "Stop the running tasch instance",
 		Run: func(cmd *cobra.Command, args []string) {
-			cfg := loadConfig()
+			cfg := loadConfigForStop()
 			// Outlast the daemon's own drain, plus a margin for the final shutdown steps.
 			if err := daemon.StopDaemon(cfg.DrainTimeout + 15); err != nil {
 				log.Fatalf("%v", err)

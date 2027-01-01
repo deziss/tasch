@@ -30,8 +30,8 @@ func ValidateEnvMap(env map[string]string) error {
 		if blockedEnvKeys[strings.ToUpper(k)] {
 			return fmt.Errorf("environment variable %q is reserved and cannot be overridden", k)
 		}
-		if strings.ContainsRune(v, '\x00') {
-			return fmt.Errorf("environment variable %q contains NUL byte", k)
+		if strings.ContainsAny(v, "\x00\r\n") {
+			return fmt.Errorf("environment variable %q contains a NUL byte or a line break", k)
 		}
 	}
 	return nil

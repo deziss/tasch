@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -54,18 +55,35 @@ func newWorkspaceManager(cfg *config.Config, store workspace.StateStore) (*works
 		},
 		DefaultEnv:    cfg.Workspace.DefaultEnv,
 		StaticUserEnv: cfg.Workspace.UserEnv,
+		MaxGPUs:       cfg.Workspace.MaxGPUs,
+		MaxCPUs:       cfg.Workspace.MaxCPUs,
+		MaxMemoryMB:   cfg.Workspace.MaxMemoryMB,
 	}
 	return workspace.NewManager(mgrCfg, catalog, homes, runtime, store)
 }
 
 // registerWorkspaceRoutes mounts the workspace lifecycle HTTP/JSON API onto mux.
-func registerWorkspaceRoutes(mux *http.ServeMux, mgr *workspace.Manager, authn *auth.Authenticator) {
+func registerWorkspaceRoutes(mux *http.ServeMux, mgr *workspace.Manager, authn *auth.Authenticator, trustedOrigins []string) {
 	if mgr == nil {
 		return
 	}
 
+	// A browser sends these requests from any page the user has open, and with authentication off
+	// nothing else would tell them apart from the user's own. Origins already trusted with the
+	// scheduler API are trusted here.
+	crossOrigin := http.NewCrossOriginProtection()
+	for _, origin := range trustedOrigins {
+		if err := crossOrigin.AddTrustedOrigin(strings.TrimSuffix(origin, "/")); err != nil {
+			slog.Warn("ignoring an invalid entry in api.cors_origins for workspaces", "origin", origin, "error", err)
+		}
+	}
+
 	withAuth := func(fn func(w http.ResponseWriter, r *http.Request, p *auth.Principal)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
+			if err := crossOrigin.Check(r); err != nil {
+				writeJSONError(w, http.StatusForbidden, err.Error())
+				return
+			}
 			p, err := authn.AuthenticateHeader(r.Header.Get("Authorization"))
 			if err != nil {
 				writeJSONError(w, http.StatusUnauthorized, err.Error())

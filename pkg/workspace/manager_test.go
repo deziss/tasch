@@ -269,8 +269,8 @@ func TestBuildRunArgsDeterministic(t *testing.T) {
 		Env:      map[string]string{"B": "2", "A": "1"},
 		Mounts:   []MountSpec{{HostPath: "/data/alice", ContainerPath: "/workspace"}},
 		Ports:    []PortMapping{{HostPort: 8888, ContainerPort: 8888}},
-	})
-	if !slices.Contains(args, "--gpus") || !slices.Contains(args, "A=1") || !slices.Contains(args, "B=2") {
+	}, "/tmp/env")
+	if !slices.Contains(args, "--gpus") || !slices.Contains(args, "/tmp/env") || slices.Contains(args, "A=1") {
 		t.Fatalf("unexpected docker run args: %v", args)
 	}
 }

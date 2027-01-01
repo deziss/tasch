@@ -132,6 +132,45 @@ type WorkspaceConfig struct {
 	VSCodePortEnd             int                          `yaml:"vscode_port_end"`
 	DefaultEnv                map[string]string            `yaml:"default_env"`
 	UserEnv                   map[string]map[string]string `yaml:"user_env"`
+
+	// Ceilings on what one request may ask for. 0 is unlimited.
+	MaxGPUs     int   `yaml:"max_gpus"`
+	MaxCPUs     int   `yaml:"max_cpus"`
+	MaxMemoryMB int64 `yaml:"max_memory_mb"`
+}
+
+func (w *WorkspaceConfig) validate() error {
+	// Docker publishes ports on an address, not a name. Resolving a name here would bind whatever
+	// it happened to point at during startup.
+	if w.HostAddress != "" && net.ParseIP(w.HostAddress) == nil {
+		return fmt.Errorf("workspace.host_address must be an IP address (got %q)", w.HostAddress)
+	}
+	for _, r := range []struct {
+		name       string
+		start, end int
+	}{
+		{"jupyter", w.JupyterPortStart, w.JupyterPortEnd},
+		{"vscode", w.VSCodePortStart, w.VSCodePortEnd},
+	} {
+		if r.start < 1 || r.end > 65535 || r.start > r.end {
+			return fmt.Errorf("workspace.%s_port_start and _end must be an ascending range within 1-65535 (got %d-%d)",
+				r.name, r.start, r.end)
+		}
+	}
+	if w.JupyterPortStart <= w.VSCodePortEnd && w.VSCodePortStart <= w.JupyterPortEnd {
+		return fmt.Errorf("workspace: the jupyter ports %d-%d and vscode ports %d-%d overlap",
+			w.JupyterPortStart, w.JupyterPortEnd, w.VSCodePortStart, w.VSCodePortEnd)
+	}
+	for name, v := range map[string]int64{
+		"default_ttl_seconds": int64(w.DefaultTTLSeconds), "default_idle_timeout_seconds": int64(w.DefaultIdleTimeoutSeconds),
+		"cleanup_interval_seconds": int64(w.CleanupIntervalSeconds),
+		"max_gpus":                 int64(w.MaxGPUs), "max_cpus": int64(w.MaxCPUs), "max_memory_mb": w.MaxMemoryMB,
+	} {
+		if v < 0 {
+			return fmt.Errorf("workspace.%s cannot be negative (got %d)", name, v)
+		}
+	}
+	return nil
 }
 
 // WorkspaceImageConfig describes an allowed Docker image in the workspace catalog.
@@ -549,6 +588,9 @@ func DefaultConfig() *Config {
 			JupyterPortEnd:            8988,
 			VSCodePortStart:           8443,
 			VSCodePortEnd:             8543,
+			MaxGPUs:                   8,
+			MaxCPUs:                   16,
+			MaxMemoryMB:               65536,
 		},
 		Preemption: PreemptionConfig{
 			// Off, because it throws away work in progress. The numbers are the defaults that
@@ -800,6 +842,12 @@ func SaveConfig(path string, cfg *Config) error {
 
 // Validate checks the config for combinations that would otherwise fail silently at runtime.
 func (c *Config) Validate() error {
+	if c.Workspace.Enabled {
+		if err := c.Workspace.validate(); err != nil {
+			return err
+		}
+	}
+
 	switch c.Role {
 	case "master", "worker", "both":
 	default:

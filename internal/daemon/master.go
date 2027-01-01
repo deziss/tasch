@@ -2593,6 +2593,8 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 			return nil, fmt.Errorf("high availability: %w", err)
 		}
 		stateStore = ha.NewReplicated(raftNode)
+		slog.Warn("running several masters is experimental: an accepted job can be lost during failover, " +
+			"and Raft traffic is not encrypted or authenticated; keep its port on a private network")
 		slog.Info("high availability enabled", "node_id", cfg.HA.NodeID, "peers", len(cfg.HA.Peers))
 	}
 
@@ -2748,6 +2750,8 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 
 	var wsMgr *workspace.Manager
 	if cfg.Workspace.Enabled {
+		slog.Warn("workspaces are experimental: they run as Docker containers on this master, outside " +
+			"the scheduler, so quotas and GPU tracking do not see them")
 		wsMgr, err = newWorkspaceManager(cfg, db)
 		if err != nil {
 			shutdownCancel()

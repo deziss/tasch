@@ -30,6 +30,11 @@ type ManagerConfig struct {
 	VSCodePorts               PortRange
 	DefaultEnv                map[string]string
 	StaticUserEnv             map[string]map[string]string
+
+	// Ceilings on what one request may ask for. 0 is unlimited.
+	MaxGPUs     int
+	MaxCPUs     int
+	MaxMemoryMB int64
 }
 
 // Manager coordinates workspace creation, Docker container execution,
@@ -124,11 +129,51 @@ func (m *Manager) Images() []ImageSpec {
 	return m.catalog.List()
 }
 
+const (
+	// Limits for an image whose catalog entry names none. Without them the container would have
+	// no limit at all.
+	fallbackCPUs     = 2
+	fallbackMemoryMB = 4096
+
+	minMemoryMB       = 128
+	maxTimeoutSeconds = 365 * 24 * 60 * 60
+)
+
+// checkLimits refuses sizes that are negative, unusably small, or above the configured ceilings.
+// It looks only at what was asked for: the catalog's own defaults are the operator's choice.
+func (m *Manager) checkLimits(req CreateRequest) error {
+	for _, f := range []struct {
+		name            string
+		value, min, max int64 // max 0 is unlimited
+	}{
+		{"gpus", int64(req.GPUs), 1, int64(m.cfg.MaxGPUs)},
+		{"cpus", int64(req.CPUs), 1, int64(m.cfg.MaxCPUs)},
+		{"memory_mb", req.MemoryMB, minMemoryMB, m.cfg.MaxMemoryMB},
+		{"ttl_seconds", int64(req.TTLSeconds), 1, maxTimeoutSeconds},
+		{"idle_timeout_seconds", int64(req.IdleTimeoutSeconds), 1, maxTimeoutSeconds},
+	} {
+		if f.value == 0 { // unset: a default applies
+			continue
+		}
+		if f.value < f.min {
+			return fmt.Errorf("%s must be at least %d (got %d)", f.name, f.min, f.value)
+		}
+		if f.max > 0 && f.value > f.max {
+			return fmt.Errorf("%s may be at most %d (got %d)", f.name, f.max, f.value)
+		}
+	}
+	return nil
+}
+
 // Create provisions a new workspace, ensures the owner's persistent home directory,
 // resolves per-user environment variables, starts the Docker container, and optionally
 // launches JupyterLab and/or VS Code.
 func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Workspace, error) {
 	if err := ValidateOwner(req.Owner); err != nil {
+		return nil, err
+	}
+
+	if err := m.checkLimits(req); err != nil {
 		return nil, err
 	}
 
@@ -182,9 +227,15 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Workspace, er
 	if cpus == 0 {
 		cpus = spec.DefaultCPUs
 	}
+	if cpus == 0 {
+		cpus = fallbackCPUs
+	}
 	memMB := req.MemoryMB
 	if memMB == 0 {
 		memMB = spec.DefaultMemoryMB
+	}
+	if memMB == 0 {
+		memMB = fallbackMemoryMB
 	}
 	ttl := req.TTLSeconds
 	if ttl == 0 {
@@ -257,8 +308,8 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Workspace, er
 			{HostPath: homeDir, ContainerPath: containerHome},
 		},
 		Ports: []PortMapping{
-			{HostPort: jupyterPort, ContainerPort: jupyterPort},
-			{HostPort: vscodePort, ContainerPort: vscodePort},
+			{HostIP: m.cfg.HostAddress, HostPort: jupyterPort, ContainerPort: jupyterPort},
+			{HostIP: m.cfg.HostAddress, HostPort: vscodePort, ContainerPort: vscodePort},
 		},
 		Labels: map[string]string{
 			"tasch.workspace.id":    ws.ID,
@@ -310,6 +361,9 @@ func (m *Manager) Get(idOrName, owner string) (*Workspace, error) {
 
 // List returns workspaces sorted by creation time (newest first).
 // If owner is non-empty, only workspaces owned by that user are returned.
+//
+// Environments and IDE credentials are left out; Get returns them. A listing is what ends up in
+// terminals, scripts and screenshots, and an administrator's covers every user.
 func (m *Manager) List(owner string) []*Workspace {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -318,7 +372,11 @@ func (m *Manager) List(owner string) []*Workspace {
 		if owner != "" && ws.Owner != owner {
 			continue
 		}
-		out = append(out, cloneWorkspace(ws))
+		cp := cloneWorkspace(ws)
+		cp.Env = nil
+		cp.Jupyter.hideCredentials()
+		cp.VSCode.hideCredentials()
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)

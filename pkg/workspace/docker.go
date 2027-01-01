@@ -4,8 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"net"
+	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +26,7 @@ type MountSpec struct {
 
 // PortMapping maps a host port to a container port.
 type PortMapping struct {
+	HostIP        string // address to publish on; empty means every interface
 	HostPort      int
 	ContainerPort int
 	Protocol      string // tcp (default) or udp
@@ -80,10 +86,27 @@ func NewDockerCLI(binary string) *DockerCLI {
 	return &DockerCLI{Binary: binary}
 }
 
-// BuildRunArgs constructs the `docker run` argument slice for a RunSpec.
+// pidsLimit stops a fork bomb in one workspace from taking the host down. It leaves room for
+// notebooks that start many worker processes.
+const pidsLimit = 4096
+
+// keptCapabilities are added back after dropping every capability. They are what root inside the
+// container needs to install packages and to use a home directory owned by the service account.
+// What stays dropped compared with Docker's default includes raw sockets and device nodes.
+var keptCapabilities = []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"}
+
+// BuildRunArgs constructs the `docker run` argument slice for a RunSpec. The environment is read
+// from envFile, which is omitted when empty: arguments are visible to every user on the host.
 // Exported for deterministic unit testing of generated container flags.
-func BuildRunArgs(spec RunSpec) []string {
-	args := []string{"run", "-d", "--name", spec.Name}
+func BuildRunArgs(spec RunSpec, envFile string) []string {
+	args := []string{"run", "-d", "--name", spec.Name,
+		"--security-opt", "no-new-privileges",
+		"--pids-limit", strconv.Itoa(pidsLimit),
+		"--cap-drop", "ALL",
+	}
+	for _, c := range keptCapabilities {
+		args = append(args, "--cap-add", c)
+	}
 	if spec.WorkDir != "" {
 		args = append(args, "-w", spec.WorkDir)
 	}
@@ -97,14 +120,8 @@ func BuildRunArgs(spec RunSpec) []string {
 		args = append(args, "--gpus", strconv.Itoa(spec.GPUs))
 	}
 
-	// Sort keys so generated arguments are deterministic.
-	envKeys := make([]string, 0, len(spec.Env))
-	for k := range spec.Env {
-		envKeys = append(envKeys, k)
-	}
-	sort.Strings(envKeys)
-	for _, k := range envKeys {
-		args = append(args, "-e", fmt.Sprintf("%s=%s", k, spec.Env[k]))
+	if envFile != "" {
+		args = append(args, "--env-file", envFile)
 	}
 
 	for _, m := range spec.Mounts {
@@ -120,7 +137,11 @@ func BuildRunArgs(spec RunSpec) []string {
 		if proto == "" {
 			proto = "tcp"
 		}
-		args = append(args, "-p", fmt.Sprintf("%d:%d/%s", p.HostPort, p.ContainerPort, proto))
+		host := strconv.Itoa(p.HostPort)
+		if p.HostIP != "" {
+			host = net.JoinHostPort(p.HostIP, host)
+		}
+		args = append(args, "-p", fmt.Sprintf("%s:%d/%s", host, p.ContainerPort, proto))
 	}
 
 	labelKeys := make([]string, 0, len(spec.Labels))
@@ -142,9 +163,40 @@ func BuildRunArgs(spec RunSpec) []string {
 	return args
 }
 
+// writeEnvFile writes env in Docker's KEY=value format to a file only this user can read. The
+// returned function deletes it. An empty env needs no file and returns an empty path.
+func writeEnvFile(env map[string]string) (path string, cleanup func(), err error) {
+	if len(env) == 0 {
+		return "", func() {}, nil
+	}
+	var b strings.Builder
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		// The format has no escaping, so a newline would start another variable.
+		if strings.ContainsAny(k+env[k], "\r\n") {
+			return "", nil, fmt.Errorf("environment variable %q contains a line break", k)
+		}
+		fmt.Fprintf(&b, "%s=%s\n", k, env[k])
+	}
+	f, err := os.CreateTemp("", "tasch-env-*") // created with mode 0600
+	if err != nil {
+		return "", nil, fmt.Errorf("write container environment: %w", err)
+	}
+	cleanup = func() { _ = os.Remove(f.Name()) }
+	_, err = f.WriteString(b.String())
+	if err = errors.Join(err, f.Close()); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("write container environment: %w", err)
+	}
+	return f.Name(), cleanup, nil
+}
+
 func (d *DockerCLI) RunContainer(ctx context.Context, spec RunSpec) (string, error) {
-	args := BuildRunArgs(spec)
-	out, stderr, err := d.run(ctx, args...)
+	envFile, cleanup, err := writeEnvFile(spec.Env)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	out, stderr, err := d.run(ctx, BuildRunArgs(spec, envFile)...)
 	if err != nil {
 		return "", fmt.Errorf("docker run failed: %w (%s)", err, strings.TrimSpace(stderr))
 	}
@@ -210,13 +262,13 @@ func (d *DockerCLI) Exec(ctx context.Context, id string, cmd []string, env map[s
 	if detach {
 		args = append(args, "-d")
 	}
-	envKeys := make([]string, 0, len(env))
-	for k := range env {
-		envKeys = append(envKeys, k)
+	envFile, cleanup, err := writeEnvFile(env)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(envKeys)
-	for _, k := range envKeys {
-		args = append(args, "-e", fmt.Sprintf("%s=%s", k, env[k]))
+	defer cleanup()
+	if envFile != "" {
+		args = append(args, "--env-file", envFile)
 	}
 	args = append(args, id)
 	args = append(args, cmd...)
@@ -225,7 +277,7 @@ func (d *DockerCLI) Exec(ctx context.Context, id string, cmd []string, env map[s
 	var stdout, stderr bytes.Buffer
 	c.Stdout = &stdout
 	c.Stderr = &stderr
-	err := c.Run()
+	err = c.Run()
 	exitCode := 0
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {

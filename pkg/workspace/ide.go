@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,10 +95,11 @@ func startJupyter(ctx context.Context, rt ContainerRuntime, ws *Workspace) error
 
 	portStr := strconv.Itoa(ws.Jupyter.Port)
 	script := fmt.Sprintf(
-		`nohup jupyter lab --no-browser --ip=0.0.0.0 --port=%s --ServerApp.token=%s --ServerApp.base_url=/ --notebook-dir=%s >%s 2>&1 & echo $! > %s`,
-		portStr, ws.Jupyter.Token, ws.WorkDir, jupyterLogFile, jupyterPIDFile,
+		`nohup jupyter lab --no-browser --ip=0.0.0.0 --port=%s --ServerApp.base_url=/ --notebook-dir=%s >%s 2>&1 & echo $! > %s`,
+		portStr, ws.WorkDir, jupyterLogFile, jupyterPIDFile,
 	)
-	if _, err := rt.Exec(ctx, ws.ContainerID, []string{"sh", "-c", script}, nil, false); err != nil {
+	env := map[string]string{"JUPYTER_TOKEN": ws.Jupyter.Token}
+	if _, err := rt.Exec(ctx, ws.ContainerID, []string{"sh", "-c", script}, env, false); err != nil {
 		ws.Jupyter.Running = false
 		ws.Jupyter.Error = err.Error()
 		return fmt.Errorf("start jupyterlab: %w", err)
@@ -110,7 +112,7 @@ func startJupyter(ctx context.Context, rt ContainerRuntime, ws *Workspace) error
 	ws.Jupyter.Enabled = true
 	ws.Jupyter.Running = true
 	ws.Jupyter.StartedAt = time.Now().UTC()
-	ws.Jupyter.URL = fmt.Sprintf("http://%s:%d/?token=%s", host, ws.Jupyter.Port, ws.Jupyter.Token)
+	ws.Jupyter.URL = fmt.Sprintf("http://%s/?token=%s", net.JoinHostPort(host, portStr), ws.Jupyter.Token)
 	ws.Jupyter.Error = ""
 	return nil
 }
@@ -177,7 +179,7 @@ func startVSCode(ctx context.Context, rt ContainerRuntime, ws *Workspace) error 
 	ws.VSCode.Enabled = true
 	ws.VSCode.Running = true
 	ws.VSCode.StartedAt = time.Now().UTC()
-	ws.VSCode.URL = fmt.Sprintf("http://%s:%d/", host, ws.VSCode.Port)
+	ws.VSCode.URL = fmt.Sprintf("http://%s/", net.JoinHostPort(host, portStr))
 	ws.VSCode.Error = ""
 	return nil
 }

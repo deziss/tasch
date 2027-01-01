@@ -4,7 +4,10 @@
 // TTL/idle workspace cleanup.
 package workspace
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // State represents the lifecycle state of a workspace.
 type State string
@@ -50,6 +53,15 @@ type ServiceEndpoint struct {
 	Token     string    `json:"token,omitempty"`
 	StartedAt time.Time `json:"started_at,omitempty"`
 	Error     string    `json:"error,omitempty"`
+}
+
+// hideCredentials removes the token, including the copy in the URL's query.
+func (e *ServiceEndpoint) hideCredentials() {
+	if e == nil {
+		return
+	}
+	e.Token = ""
+	e.URL, _, _ = strings.Cut(e.URL, "?")
 }
 
 // Workspace represents a provisioned interactive environment for a user.

@@ -56,7 +56,7 @@ func TestWorkspaceHTTPAuthAndLifecycle(t *testing.T) {
 	}
 
 	mux := http.NewServeMux()
-	registerWorkspaceRoutes(mux, mgr, authn)
+	registerWorkspaceRoutes(mux, mgr, authn, nil)
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 

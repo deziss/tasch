@@ -55,7 +55,7 @@ func startHTTPAPI(srv *schedulerServer, cfg *config.Config, authn *auth.Authenti
 		mux.Handle(path, handler)
 	}
 	if wsMgr != nil {
-		registerWorkspaceRoutes(mux, wsMgr, authn)
+		registerWorkspaceRoutes(mux, wsMgr, authn, cfg.API.CORSOrigins)
 	}
 
 	// The MCP endpoint rides on this listener, not on the metrics port: that one

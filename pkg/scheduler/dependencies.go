@@ -26,7 +26,8 @@ type Eligibility int
 const (
 	// EligibleNow: nothing is holding the job back.
 	EligibleNow Eligibility = iota
-	// EligibleWaiting: a dependency has not finished, or the array is at its concurrency limit.
+	// EligibleWaiting: a dependency has not finished, the array is at its concurrency limit, or
+	// the job is waiting to retry.
 	EligibleWaiting
 	// EligibleDoomed: a dependency ended in a way this job can never be released by, so it will
 	// never run and should be failed rather than left in the queue forever.
@@ -67,6 +68,14 @@ func (gs *GlobalScheduler) eligibilityLocked(job *Job, arrayRunning map[string]i
 			if state != StateCompleted {
 				return EligibleDoomed, fmt.Sprintf("%s ended %s", depID, strings.ToLower(state))
 			}
+		}
+	}
+
+	if !job.NotBefore.IsZero() {
+		if wait := time.Until(job.NotBefore); wait > 0 {
+			// Rounded up, so it never says "in 0s" about a job that is still waiting.
+			seconds := (wait + time.Second - 1).Truncate(time.Second)
+			return EligibleWaiting, fmt.Sprintf("retry %d of %d in %s", job.RetryCount, job.MaxRetries, seconds)
 		}
 	}
 
@@ -188,6 +197,7 @@ func (gs *GlobalScheduler) FailQueued(jobID, reason string) (*Job, bool) {
 		heap.Remove(&gs.queue, job.index)
 	}
 	job.State = StateFailed
+	job.NotBefore = time.Time{}
 	job.Error = reason
 	job.EndTime = time.Now()
 	gs.notifyJobChangeLocked(job)

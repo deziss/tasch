@@ -44,6 +44,9 @@ type Job struct {
 	// Retry
 	MaxRetries int `json:"max_retries"`
 	RetryCount int `json:"retry_count"`
+	// NotBefore is when a job waiting to retry may start. It is saved with the job so the wait
+	// survives a restart, and is zero for a job that is not waiting.
+	NotBefore time.Time `json:"not_before,omitzero"`
 
 	// Distributed job group
 	GroupID string `json:"group_id,omitempty"`
@@ -338,6 +341,7 @@ func (gs *GlobalScheduler) Cancel(jobID string) (*Job, bool) {
 		heap.Remove(&gs.queue, job.index)
 	}
 	job.State = StateCancelled
+	job.NotBefore = time.Time{}
 	job.EndTime = time.Now()
 	gs.notifyJobChangeLocked(job)
 	return job.Copy(), true
@@ -433,6 +437,8 @@ func (gs *GlobalScheduler) AdoptRunning(jobID, workerNode string, attempt int64,
 
 	job.State = StateRunning
 	job.WorkerNode = workerNode
+	job.NotBefore = time.Time{}
+	job.Output = ""
 	job.Error = ""
 	job.EndTime = time.Time{}
 	if attempt > job.Attempt {
@@ -467,8 +473,40 @@ func (gs *GlobalScheduler) MarkRunning(jobID, workerNode string) (attempt int64,
 	job.WorkerNode = workerNode
 	job.StartTime = time.Now()
 	job.Attempt++
+	// What a failed attempt left behind describes that attempt, not this one.
+	job.NotBefore = time.Time{}
+	job.EndTime = time.Time{}
+	job.Output = ""
+	job.Error = ""
 	gs.notifyJobChangeLocked(job)
 	return job.Attempt, true
+}
+
+// Retry puts a job whose current attempt failed back in the queue, to start no earlier than
+// notBefore.
+//
+// It is one step so that the job is never seen, or saved, as FAILED in between: the jobs waiting
+// on it would be failed as unreachable, and a restart would lose the retry. The attempt must be
+// the one running now, so a late or repeated report cannot use up a retry. The output and error
+// stay on the job while it waits, to show why it is being retried.
+func (gs *GlobalScheduler) Retry(jobID string, attempt int64, notBefore time.Time, output, errMsg string) (*Job, bool) {
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	job, ok := gs.jobs[jobID]
+	if !ok || job.State != StateRunning || job.Attempt != attempt {
+		return nil, false
+	}
+	job.State = StateQueued
+	job.RetryCount++
+	job.NotBefore = notBefore
+	job.WorkerNode = ""
+	job.StartTime = time.Time{}
+	job.EndTime = time.Time{}
+	job.Output = output
+	job.Error = errMsg
+	heap.Push(&gs.queue, job)
+	gs.notifyJobChangeLocked(job)
+	return job.Copy(), true
 }
 
 // RequeueRunningJob transitions a RUNNING job back to QUEUED state and pushes it back onto the heap.

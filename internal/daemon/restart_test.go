@@ -30,6 +30,7 @@ func restarted(t *testing.T, old *testMaster) (m *testMaster, running []string) 
 	}
 	m = newTestMaster(t)
 	m.nodes = old.nodes
+	fillIndex(m.index, db, saved, historyStart(m.cfg))
 	return m, restoreJobs(m.queue, saved)
 }
 

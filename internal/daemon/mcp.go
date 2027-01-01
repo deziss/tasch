@@ -416,6 +416,9 @@ func mcpTools(be mcpBackend, authn *auth.Authenticator) []mcpTool {
 					if err != nil {
 						return nil, err
 					}
+					if resp.State == "NOT_FOUND" { // unknown, or not theirs to see
+						return nil, auth.ErrJobForbidden(a.JobID)
+					}
 					obj, err := protoObject(resp)
 					if err != nil {
 						return nil, err

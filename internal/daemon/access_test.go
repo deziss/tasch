@@ -43,8 +43,8 @@ var errStreamDone = errors.New("seen enough")
 // canSee reports whether status, list, log stream and log tail show the job to the caller. They must agree.
 func canSee(t *testing.T, m *testMaster, ctx context.Context, id string) bool {
 	t.Helper()
-	_, err := m.GetJobStatus(ctx, &pb.GetJobStatusRequest{JobId: id})
-	status := err == nil
+	got, err := m.GetJobStatus(ctx, &pb.GetJobStatusRequest{JobId: id})
+	status := err == nil && got.State != "NOT_FOUND"
 
 	resp, err := m.ListJobs(ctx, &pb.ListJobsRequest{})
 	if err != nil {
@@ -134,6 +134,10 @@ func TestAStandbyNamesTheLeader(t *testing.T) {
 		"CancelJob":  func() error { _, err := m.CancelJob(ctx, &pb.CancelJobRequest{JobId: id}); return err },
 		"CancelJobs": func() error { _, err := m.CancelJobs(ctx, &pb.CancelJobsRequest{JobIds: []string{id}}); return err },
 		"WhoAmI":     func() error { _, err := m.WhoAmI(ctx, &pb.WhoAmIRequest{}); return err },
+		"ClusterSummary": func() error {
+			_, err := m.ClusterSummary(ctx, &pb.ClusterSummaryRequest{})
+			return err
+		},
 		"ListAccounts": func() error {
 			_, err := m.ListAccounts(ctx, &pb.ListAccountsRequest{})
 			return err

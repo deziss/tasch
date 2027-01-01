@@ -231,16 +231,6 @@ func TestCancelJobOnSomethingAlreadyFinished(t *testing.T) {
 	}
 }
 
-func TestGetJobStatusHidesOtherPeoplesJobs(t *testing.T) {
-	m := newTestMaster(t)
-	id := m.submit(t, userCtx("alice"), &pb.SubmitJobRequest{CelRequirement: "true", Command: "true"})
-
-	_, err := m.GetJobStatus(userCtx("mallory"), &pb.GetJobStatusRequest{JobId: id})
-	if codeOf(err) != codes.NotFound {
-		t.Fatalf("reading another user's job = %v, want NotFound", err)
-	}
-}
-
 // "QUEUED" on its own does not say whether the cluster is busy or the job is waiting on
 // something specific. Saying which turns a support question into an answer.
 func TestGetJobStatusExplainsWhyAJobIsWaiting(t *testing.T) {

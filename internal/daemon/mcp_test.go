@@ -268,6 +268,10 @@ func TestMCPOwnershipAndTools(t *testing.T) {
 		if res["isError"] != true || !strings.Contains(fmt.Sprint(res), "not found") {
 			t.Fatalf("alice get_job bob's job: %v", res)
 		}
+		unknown := mcpCall(t, ts.URL, aliceBearer, "get_job", map[string]any{"job_id": "never"})
+		if got := strings.ReplaceAll(fmt.Sprint(res), bobJob, "never"); got != fmt.Sprint(unknown) {
+			t.Fatalf("a hidden job gives %s, an unknown one %v", got, unknown)
+		}
 		res = mcpCall(t, ts.URL, aliceBearer, "get_job", map[string]any{"job_id": aliceJob})
 		if res["isError"] == true {
 			t.Fatalf("alice get_job own job: %v", res)

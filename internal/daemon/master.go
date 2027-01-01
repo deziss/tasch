@@ -15,7 +15,6 @@ import (
 	"os"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +25,7 @@ import (
 	"github.com/deziss/tasch/internal/auth"
 	"github.com/deziss/tasch/internal/config"
 	"github.com/deziss/tasch/internal/ha"
+	"github.com/deziss/tasch/internal/jobindex"
 	"github.com/deziss/tasch/internal/logging"
 	"github.com/deziss/tasch/internal/policy"
 	"github.com/deziss/tasch/internal/store"
@@ -58,6 +58,7 @@ type schedulerServer struct {
 	fairshare *scheduler.FairshareCalculator
 	store     *store.Store
 	persist   *store.Writer
+	index     *jobindex.Index // answers lists and counts
 	cfg       *config.Config
 	draining  *atomic.Bool
 	ctx       context.Context
@@ -533,45 +534,6 @@ const schedulerStallThreshold = 30 * time.Second
 // fairshareInterval is how often usage decays and queued jobs are reprioritised.
 const fairshareInterval = 60 * time.Second
 
-// Page sizing for list responses. The response used to carry every job in one message, which
-// is an unbounded allocation on the master and can exceed gRPC's receive limit outright.
-const (
-	defaultPageSize = 100
-	maxPageSize     = 1000
-)
-
-// paginate returns one page of jobs and the token for the next, if any.
-//
-// The token is the offset. That is simple and adequate here: the ordering is stable, and a job
-// submitted between two calls shifts the window by one rather than corrupting it. A cursor keyed
-// on the last item would be sturdier if the ordering ever becomes user-selectable.
-func paginate(jobs []*scheduler.Job, token string, size int) ([]*scheduler.Job, string, error) {
-	if size <= 0 {
-		size = defaultPageSize
-	}
-	if size > maxPageSize {
-		size = maxPageSize
-	}
-
-	offset := 0
-	if token != "" {
-		parsed, err := strconv.Atoi(token)
-		if err != nil || parsed < 0 {
-			return nil, "", status.Errorf(codes.InvalidArgument, "invalid page_token %q", token)
-		}
-		offset = parsed
-	}
-	if offset >= len(jobs) {
-		return nil, "", nil
-	}
-
-	end := offset + size
-	if end >= len(jobs) {
-		return jobs[offset:], "", nil
-	}
-	return jobs[offset:end], strconv.Itoa(end), nil
-}
-
 // maxGroupNodes caps a distributed job's rank count. num_nodes was only clamped upward, so a
 // single request could create an unbounded number of jobs and log entries.
 const maxGroupNodes = 1024
@@ -969,189 +931,6 @@ func (s *schedulerServer) CancelJob(ctx context.Context, req *pb.CancelJobReques
 		return &pb.CancelJobResponse{JobId: req.JobId, Status: "NOT_FOUND", Message: "Job not found"}, nil
 	}
 	return &pb.CancelJobResponse{JobId: req.JobId, Status: "CANCELLED", Message: "Cancelled"}, nil
-}
-
-func (s *schedulerServer) GetJobStatus(ctx context.Context, req *pb.GetJobStatusRequest) (*pb.GetJobStatusResponse, error) {
-	caller := auth.FromContext(ctx)
-
-	job, ok := s.queue.GetJob(req.JobId)
-	if ok && !s.canView(caller, job.User, job.Account) {
-		return nil, auth.ErrJobForbidden(req.JobId)
-	}
-	// A state that a crash could still undo must not be shown as fact.
-	saveCtx, cancel := context.WithTimeout(ctx, saveTimeout)
-	defer cancel()
-	if err := s.persist.JobSaved(saveCtx, req.JobId); err != nil {
-		return nil, status.Errorf(codes.Unavailable, "job %s has changes that are not saved yet: %v", req.JobId, err)
-	}
-	if !ok {
-		if s.store != nil {
-			// Fallback to active/completed jobs in store (e.g. after restart)
-			if j, err := s.store.GetJob(req.JobId); err == nil {
-				if !s.canView(caller, j.User, j.Account) {
-					return nil, auth.ErrJobForbidden(req.JobId)
-				}
-				resp := &pb.GetJobStatusResponse{
-					JobId: j.ID, State: j.State, WorkerNode: j.WorkerNode,
-					Command: j.Command, Output: j.Output, Error: j.Error,
-					SubmitTime: j.SubmitTime.Unix(), GroupId: j.GroupID,
-				}
-				if !j.StartTime.IsZero() {
-					resp.StartTime = j.StartTime.Unix()
-				}
-				if !j.EndTime.IsZero() {
-					resp.EndTime = j.EndTime.Unix()
-				}
-				return resp, nil
-			}
-			// Fallback to dead letters
-			if j, err := s.store.GetDeadLetter(req.JobId); err == nil {
-				if !s.canView(caller, j.User, j.Account) {
-					return nil, auth.ErrJobForbidden(req.JobId)
-				}
-				resp := &pb.GetJobStatusResponse{
-					JobId: j.ID, State: j.State, WorkerNode: j.WorkerNode,
-					Command: j.Command, Output: j.Output, Error: j.Error,
-					SubmitTime: j.SubmitTime.Unix(), GroupId: j.GroupID,
-				}
-				if !j.StartTime.IsZero() {
-					resp.StartTime = j.StartTime.Unix()
-				}
-				if !j.EndTime.IsZero() {
-					resp.EndTime = j.EndTime.Unix()
-				}
-				return resp, nil
-			}
-		}
-		return &pb.GetJobStatusResponse{JobId: req.JobId, State: "NOT_FOUND"}, nil
-	}
-	resp := &pb.GetJobStatusResponse{
-		JobId: job.ID, State: job.State, WorkerNode: job.WorkerNode,
-		Command: job.Command, Output: job.Output, Error: job.Error,
-		SubmitTime: job.SubmitTime.Unix(), GroupId: job.GroupID,
-		DependsOn: job.DependsOn, ArrayId: job.ArrayID, ArrayIndex: int32(job.ArrayIndex),
-		Partition: job.Partition, Account: job.Account,
-	}
-	if !job.StartTime.IsZero() {
-		resp.StartTime = job.StartTime.Unix()
-	}
-	if !job.EndTime.IsZero() {
-		resp.EndTime = job.EndTime.Unix()
-	}
-	// "QUEUED" on its own does not distinguish a job the cluster is too busy for from one that
-	// is waiting on something specific. Saying which turns a support question into an answer.
-	if job.State == scheduler.StateQueued {
-		if eligible, reason := s.queue.Eligibility(job.ID); eligible != scheduler.EligibleNow {
-			resp.BlockedReason = reason
-		} else if ok, reason := s.policy.AdmitDispatch(job,
-			s.policy.AccountUsage(s.queue.RunningJobs()),
-			policy.PartitionUsage(s.queue.RunningJobs())); !ok {
-			resp.BlockedReason = reason
-		}
-	}
-	return resp, nil
-}
-
-// jobInfo converts a job for the list API.
-//
-// One converter for both the live queue and the dead-letter bucket, so a job does not describe
-// itself differently depending on which bucket it was read from.
-func jobInfo(j *scheduler.Job) *pb.JobInfo {
-	info := &pb.JobInfo{
-		JobId: j.ID, State: j.State, Command: j.Command, Requirement: j.Requirement,
-		WorkerNode: j.WorkerNode, Priority: int32(j.Priority), User: j.User,
-		SubmitTime: j.SubmitTime.Unix(), GroupId: j.GroupID,
-		Partition: j.Partition, Account: j.Account,
-		ArrayId: j.ArrayID, ArrayIndex: int32(j.ArrayIndex),
-		GpusRequired: int32(j.GPUsRequired), CpusRequired: int32(j.CPUsRequired),
-		MemoryRequiredMb: int32(j.MemoryRequiredMB), RetryCount: int32(j.RetryCount),
-	}
-	// A zero-valued time is "not set", and sending its Unix epoch would render as 1970 in any
-	// client that does not know to special-case it.
-	if !j.StartTime.IsZero() {
-		info.StartTime = j.StartTime.Unix()
-	}
-	if !j.EndTime.IsZero() {
-		info.EndTime = j.EndTime.Unix()
-	}
-	return info
-}
-
-func (s *schedulerServer) ListJobs(ctx context.Context, req *pb.ListJobsRequest) (*pb.ListJobsResponse, error) {
-	// Listing is scoped to what the caller owns. An unscoped list handed out every job ID,
-	// user, and command in the cluster, which is both a disclosure and the enumeration step
-	// that made forging results and cancelling other people's work practical.
-	caller := auth.FromContext(ctx)
-	stateFilter := strings.ToUpper(req.StateFilter)
-	var infos []*pb.JobInfo
-
-	if stateFilter == "DEAD_LETTER" {
-		if s.store != nil {
-			deadLetters, err := s.store.LoadDeadLetters()
-			if err != nil {
-				return nil, status.Errorf(codes.Internal, "failed to load dead letters: %v", err)
-			}
-			visible := deadLetters[:0]
-			for _, j := range deadLetters {
-				if s.canView(caller, j.User, j.Account) {
-					visible = append(visible, j)
-				}
-			}
-			sort.Slice(visible, func(a, b int) bool {
-				if !visible[a].SubmitTime.Equal(visible[b].SubmitTime) {
-					return visible[a].SubmitTime.After(visible[b].SubmitTime)
-				}
-				return visible[a].ID < visible[b].ID
-			})
-
-			page, nextToken, err := paginate(visible, req.PageToken, int(req.PageSize))
-			if err != nil {
-				return nil, err
-			}
-			for _, j := range page {
-				infos = append(infos, jobInfo(j))
-			}
-			return &pb.ListJobsResponse{
-				Jobs: infos, NextPageToken: nextToken, TotalMatching: int32(len(visible)),
-			}, nil
-		}
-		return &pb.ListJobsResponse{Jobs: infos}, nil
-	}
-
-	jobs := s.queue.ListJobs(stateFilter)
-
-	visible := jobs[:0]
-	for _, j := range jobs {
-		if !s.canView(caller, j.User, j.Account) {
-			continue
-		}
-		// The user filter narrows what the caller may already see; it never widens it, so an
-		// admin can focus on one person's work without it becoming a way around the check above.
-		if req.UserFilter != "" && j.User != req.UserFilter {
-			continue
-		}
-		visible = append(visible, j)
-	}
-
-	// Jobs live in a map, so impose a deterministic order before paging. Newest first, with the
-	// ID breaking ties, so a token stays meaningful between calls.
-	sort.Slice(visible, func(a, b int) bool {
-		if !visible[a].SubmitTime.Equal(visible[b].SubmitTime) {
-			return visible[a].SubmitTime.After(visible[b].SubmitTime)
-		}
-		return visible[a].ID < visible[b].ID
-	})
-
-	page, nextToken, err := paginate(visible, req.PageToken, int(req.PageSize))
-	if err != nil {
-		return nil, err
-	}
-	for _, j := range page {
-		infos = append(infos, jobInfo(j))
-	}
-	return &pb.ListJobsResponse{
-		Jobs: infos, NextPageToken: nextToken, TotalMatching: int32(len(visible)),
-	}, nil
 }
 
 func (s *schedulerServer) StreamLogs(req *pb.LogStreamRequest, stream pb.SchedulerService_StreamLogsServer) error {
@@ -2595,8 +2374,9 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 		return nil, fmt.Errorf("load saved jobs: %w", err)
 	}
 	orphaned := restoreJobs(queue, saved)
-	queue.OnJobChange = persist.Job
-	queue.OnGroupChange = persist.Group
+	index := jobindex.New()
+	fillIndex(index, db, saved, historyStart(cfg))
+	watchQueue(queue, persist, index)
 
 	groups, err := db.LoadGroups()
 	if err != nil {
@@ -2740,7 +2520,7 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 
 	srv := &schedulerServer{
 		disc: disc, queue: queue, eval: eval, bus: bus, fairshare: fairshare,
-		store: db, persist: persist, cfg: cfg, draining: draining, cb: cb, gpuTracker: gt,
+		store: db, persist: persist, index: index, cfg: cfg, draining: draining, cb: cb, gpuTracker: gt,
 		cordons: cordons, state: stateStore, raftNode: raftNode, policy: pol, reservations: reservations,
 		dispatchPending: make(map[string]time.Time),
 		logStore:        make(map[string][]*pb.LogMessage), logChannels: make(map[string][]chan *pb.LogMessage),
@@ -2776,6 +2556,7 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 	go dispatchLoop(shutdownCtx, srv)
 	go maintenanceLoop(shutdownCtx, srv)
 	go srv.watchNodes(shutdownCtx)
+	go historyLoop(shutdownCtx, srv)
 	go reapUnclaimedJobs(srv, orphaned)
 	go walltimeEnforcer(shutdownCtx, srv)
 	go dispatchTimeoutEnforcer(shutdownCtx, srv)

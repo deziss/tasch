@@ -78,6 +78,23 @@ const (
 	// SchedulerServiceWatchDispatchProcedure is the fully-qualified name of the SchedulerService's
 	// WatchDispatch RPC.
 	SchedulerServiceWatchDispatchProcedure = "/v1.SchedulerService/WatchDispatch"
+	// SchedulerServiceWhoAmIProcedure is the fully-qualified name of the SchedulerService's WhoAmI RPC.
+	SchedulerServiceWhoAmIProcedure = "/v1.SchedulerService/WhoAmI"
+	// SchedulerServiceClusterSummaryProcedure is the fully-qualified name of the SchedulerService's
+	// ClusterSummary RPC.
+	SchedulerServiceClusterSummaryProcedure = "/v1.SchedulerService/ClusterSummary"
+	// SchedulerServiceListAccountsProcedure is the fully-qualified name of the SchedulerService's
+	// ListAccounts RPC.
+	SchedulerServiceListAccountsProcedure = "/v1.SchedulerService/ListAccounts"
+	// SchedulerServiceListPartitionsProcedure is the fully-qualified name of the SchedulerService's
+	// ListPartitions RPC.
+	SchedulerServiceListPartitionsProcedure = "/v1.SchedulerService/ListPartitions"
+	// SchedulerServiceCancelJobsProcedure is the fully-qualified name of the SchedulerService's
+	// CancelJobs RPC.
+	SchedulerServiceCancelJobsProcedure = "/v1.SchedulerService/CancelJobs"
+	// SchedulerServiceForgetNodeProcedure is the fully-qualified name of the SchedulerService's
+	// ForgetNode RPC.
+	SchedulerServiceForgetNodeProcedure = "/v1.SchedulerService/ForgetNode"
 )
 
 // SchedulerServiceClient is a client for the v1.SchedulerService service.
@@ -130,6 +147,18 @@ type SchedulerServiceClient interface {
 	// every credential the cluster dispatched. This stream carries only the calling node's work
 	// and rides the same authenticated, optionally TLS-protected connection as everything else.
 	WatchDispatch(context.Context, *connect.Request[v1.WatchDispatchRequest]) (*connect.ServerStreamForClient[v1.DispatchMessage], error)
+	// Who the caller is, as the scheduler sees it.
+	WhoAmI(context.Context, *connect.Request[v1.WhoAmIRequest]) (*connect.Response[v1.WhoAmIResponse], error)
+	// Counts and capacity for the whole cluster, without listing anything.
+	ClusterSummary(context.Context, *connect.Request[v1.ClusterSummaryRequest]) (*connect.Response[v1.ClusterSummaryResponse], error)
+	// Accounts with their limits and what they use now.
+	ListAccounts(context.Context, *connect.Request[v1.ListAccountsRequest]) (*connect.Response[v1.ListAccountsResponse], error)
+	// Partitions the caller may submit to.
+	ListPartitions(context.Context, *connect.Request[v1.ListPartitionsRequest]) (*connect.Response[v1.ListPartitionsResponse], error)
+	// Cancels several jobs, or a whole array or distributed job, in one save.
+	CancelJobs(context.Context, *connect.Request[v1.CancelJobsRequest]) (*connect.Response[v1.CancelJobsResponse], error)
+	// Removes a node that is down from the list of known nodes. Admins only.
+	ForgetNode(context.Context, *connect.Request[v1.ForgetNodeRequest]) (*connect.Response[v1.ForgetNodeResponse], error)
 }
 
 // NewSchedulerServiceClient constructs a client for the v1.SchedulerService service. By default, it
@@ -233,6 +262,42 @@ func NewSchedulerServiceClient(httpClient connect.HTTPClient, baseURL string, op
 			connect.WithSchema(schedulerServiceMethods.ByName("WatchDispatch")),
 			connect.WithClientOptions(opts...),
 		),
+		whoAmI: connect.NewClient[v1.WhoAmIRequest, v1.WhoAmIResponse](
+			httpClient,
+			baseURL+SchedulerServiceWhoAmIProcedure,
+			connect.WithSchema(schedulerServiceMethods.ByName("WhoAmI")),
+			connect.WithClientOptions(opts...),
+		),
+		clusterSummary: connect.NewClient[v1.ClusterSummaryRequest, v1.ClusterSummaryResponse](
+			httpClient,
+			baseURL+SchedulerServiceClusterSummaryProcedure,
+			connect.WithSchema(schedulerServiceMethods.ByName("ClusterSummary")),
+			connect.WithClientOptions(opts...),
+		),
+		listAccounts: connect.NewClient[v1.ListAccountsRequest, v1.ListAccountsResponse](
+			httpClient,
+			baseURL+SchedulerServiceListAccountsProcedure,
+			connect.WithSchema(schedulerServiceMethods.ByName("ListAccounts")),
+			connect.WithClientOptions(opts...),
+		),
+		listPartitions: connect.NewClient[v1.ListPartitionsRequest, v1.ListPartitionsResponse](
+			httpClient,
+			baseURL+SchedulerServiceListPartitionsProcedure,
+			connect.WithSchema(schedulerServiceMethods.ByName("ListPartitions")),
+			connect.WithClientOptions(opts...),
+		),
+		cancelJobs: connect.NewClient[v1.CancelJobsRequest, v1.CancelJobsResponse](
+			httpClient,
+			baseURL+SchedulerServiceCancelJobsProcedure,
+			connect.WithSchema(schedulerServiceMethods.ByName("CancelJobs")),
+			connect.WithClientOptions(opts...),
+		),
+		forgetNode: connect.NewClient[v1.ForgetNodeRequest, v1.ForgetNodeResponse](
+			httpClient,
+			baseURL+SchedulerServiceForgetNodeProcedure,
+			connect.WithSchema(schedulerServiceMethods.ByName("ForgetNode")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -253,6 +318,12 @@ type schedulerServiceClient struct {
 	listReservations     *connect.Client[v1.ListReservationsRequest, v1.ListReservationsResponse]
 	acknowledgeStart     *connect.Client[v1.AcknowledgeStartRequest, v1.AcknowledgeStartResponse]
 	watchDispatch        *connect.Client[v1.WatchDispatchRequest, v1.DispatchMessage]
+	whoAmI               *connect.Client[v1.WhoAmIRequest, v1.WhoAmIResponse]
+	clusterSummary       *connect.Client[v1.ClusterSummaryRequest, v1.ClusterSummaryResponse]
+	listAccounts         *connect.Client[v1.ListAccountsRequest, v1.ListAccountsResponse]
+	listPartitions       *connect.Client[v1.ListPartitionsRequest, v1.ListPartitionsResponse]
+	cancelJobs           *connect.Client[v1.CancelJobsRequest, v1.CancelJobsResponse]
+	forgetNode           *connect.Client[v1.ForgetNodeRequest, v1.ForgetNodeResponse]
 }
 
 // SubmitJob calls v1.SchedulerService.SubmitJob.
@@ -330,6 +401,36 @@ func (c *schedulerServiceClient) WatchDispatch(ctx context.Context, req *connect
 	return c.watchDispatch.CallServerStream(ctx, req)
 }
 
+// WhoAmI calls v1.SchedulerService.WhoAmI.
+func (c *schedulerServiceClient) WhoAmI(ctx context.Context, req *connect.Request[v1.WhoAmIRequest]) (*connect.Response[v1.WhoAmIResponse], error) {
+	return c.whoAmI.CallUnary(ctx, req)
+}
+
+// ClusterSummary calls v1.SchedulerService.ClusterSummary.
+func (c *schedulerServiceClient) ClusterSummary(ctx context.Context, req *connect.Request[v1.ClusterSummaryRequest]) (*connect.Response[v1.ClusterSummaryResponse], error) {
+	return c.clusterSummary.CallUnary(ctx, req)
+}
+
+// ListAccounts calls v1.SchedulerService.ListAccounts.
+func (c *schedulerServiceClient) ListAccounts(ctx context.Context, req *connect.Request[v1.ListAccountsRequest]) (*connect.Response[v1.ListAccountsResponse], error) {
+	return c.listAccounts.CallUnary(ctx, req)
+}
+
+// ListPartitions calls v1.SchedulerService.ListPartitions.
+func (c *schedulerServiceClient) ListPartitions(ctx context.Context, req *connect.Request[v1.ListPartitionsRequest]) (*connect.Response[v1.ListPartitionsResponse], error) {
+	return c.listPartitions.CallUnary(ctx, req)
+}
+
+// CancelJobs calls v1.SchedulerService.CancelJobs.
+func (c *schedulerServiceClient) CancelJobs(ctx context.Context, req *connect.Request[v1.CancelJobsRequest]) (*connect.Response[v1.CancelJobsResponse], error) {
+	return c.cancelJobs.CallUnary(ctx, req)
+}
+
+// ForgetNode calls v1.SchedulerService.ForgetNode.
+func (c *schedulerServiceClient) ForgetNode(ctx context.Context, req *connect.Request[v1.ForgetNodeRequest]) (*connect.Response[v1.ForgetNodeResponse], error) {
+	return c.forgetNode.CallUnary(ctx, req)
+}
+
 // SchedulerServiceHandler is an implementation of the v1.SchedulerService service.
 type SchedulerServiceHandler interface {
 	// Submit a job with a CEL requirement constraint
@@ -380,6 +481,18 @@ type SchedulerServiceHandler interface {
 	// every credential the cluster dispatched. This stream carries only the calling node's work
 	// and rides the same authenticated, optionally TLS-protected connection as everything else.
 	WatchDispatch(context.Context, *connect.Request[v1.WatchDispatchRequest], *connect.ServerStream[v1.DispatchMessage]) error
+	// Who the caller is, as the scheduler sees it.
+	WhoAmI(context.Context, *connect.Request[v1.WhoAmIRequest]) (*connect.Response[v1.WhoAmIResponse], error)
+	// Counts and capacity for the whole cluster, without listing anything.
+	ClusterSummary(context.Context, *connect.Request[v1.ClusterSummaryRequest]) (*connect.Response[v1.ClusterSummaryResponse], error)
+	// Accounts with their limits and what they use now.
+	ListAccounts(context.Context, *connect.Request[v1.ListAccountsRequest]) (*connect.Response[v1.ListAccountsResponse], error)
+	// Partitions the caller may submit to.
+	ListPartitions(context.Context, *connect.Request[v1.ListPartitionsRequest]) (*connect.Response[v1.ListPartitionsResponse], error)
+	// Cancels several jobs, or a whole array or distributed job, in one save.
+	CancelJobs(context.Context, *connect.Request[v1.CancelJobsRequest]) (*connect.Response[v1.CancelJobsResponse], error)
+	// Removes a node that is down from the list of known nodes. Admins only.
+	ForgetNode(context.Context, *connect.Request[v1.ForgetNodeRequest]) (*connect.Response[v1.ForgetNodeResponse], error)
 }
 
 // NewSchedulerServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -479,6 +592,42 @@ func NewSchedulerServiceHandler(svc SchedulerServiceHandler, opts ...connect.Han
 		connect.WithSchema(schedulerServiceMethods.ByName("WatchDispatch")),
 		connect.WithHandlerOptions(opts...),
 	)
+	schedulerServiceWhoAmIHandler := connect.NewUnaryHandler(
+		SchedulerServiceWhoAmIProcedure,
+		svc.WhoAmI,
+		connect.WithSchema(schedulerServiceMethods.ByName("WhoAmI")),
+		connect.WithHandlerOptions(opts...),
+	)
+	schedulerServiceClusterSummaryHandler := connect.NewUnaryHandler(
+		SchedulerServiceClusterSummaryProcedure,
+		svc.ClusterSummary,
+		connect.WithSchema(schedulerServiceMethods.ByName("ClusterSummary")),
+		connect.WithHandlerOptions(opts...),
+	)
+	schedulerServiceListAccountsHandler := connect.NewUnaryHandler(
+		SchedulerServiceListAccountsProcedure,
+		svc.ListAccounts,
+		connect.WithSchema(schedulerServiceMethods.ByName("ListAccounts")),
+		connect.WithHandlerOptions(opts...),
+	)
+	schedulerServiceListPartitionsHandler := connect.NewUnaryHandler(
+		SchedulerServiceListPartitionsProcedure,
+		svc.ListPartitions,
+		connect.WithSchema(schedulerServiceMethods.ByName("ListPartitions")),
+		connect.WithHandlerOptions(opts...),
+	)
+	schedulerServiceCancelJobsHandler := connect.NewUnaryHandler(
+		SchedulerServiceCancelJobsProcedure,
+		svc.CancelJobs,
+		connect.WithSchema(schedulerServiceMethods.ByName("CancelJobs")),
+		connect.WithHandlerOptions(opts...),
+	)
+	schedulerServiceForgetNodeHandler := connect.NewUnaryHandler(
+		SchedulerServiceForgetNodeProcedure,
+		svc.ForgetNode,
+		connect.WithSchema(schedulerServiceMethods.ByName("ForgetNode")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/v1.SchedulerService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case SchedulerServiceSubmitJobProcedure:
@@ -511,6 +660,18 @@ func NewSchedulerServiceHandler(svc SchedulerServiceHandler, opts ...connect.Han
 			schedulerServiceAcknowledgeStartHandler.ServeHTTP(w, r)
 		case SchedulerServiceWatchDispatchProcedure:
 			schedulerServiceWatchDispatchHandler.ServeHTTP(w, r)
+		case SchedulerServiceWhoAmIProcedure:
+			schedulerServiceWhoAmIHandler.ServeHTTP(w, r)
+		case SchedulerServiceClusterSummaryProcedure:
+			schedulerServiceClusterSummaryHandler.ServeHTTP(w, r)
+		case SchedulerServiceListAccountsProcedure:
+			schedulerServiceListAccountsHandler.ServeHTTP(w, r)
+		case SchedulerServiceListPartitionsProcedure:
+			schedulerServiceListPartitionsHandler.ServeHTTP(w, r)
+		case SchedulerServiceCancelJobsProcedure:
+			schedulerServiceCancelJobsHandler.ServeHTTP(w, r)
+		case SchedulerServiceForgetNodeProcedure:
+			schedulerServiceForgetNodeHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -578,4 +739,28 @@ func (UnimplementedSchedulerServiceHandler) AcknowledgeStart(context.Context, *c
 
 func (UnimplementedSchedulerServiceHandler) WatchDispatch(context.Context, *connect.Request[v1.WatchDispatchRequest], *connect.ServerStream[v1.DispatchMessage]) error {
 	return connect.NewError(connect.CodeUnimplemented, errors.New("v1.SchedulerService.WatchDispatch is not implemented"))
+}
+
+func (UnimplementedSchedulerServiceHandler) WhoAmI(context.Context, *connect.Request[v1.WhoAmIRequest]) (*connect.Response[v1.WhoAmIResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("v1.SchedulerService.WhoAmI is not implemented"))
+}
+
+func (UnimplementedSchedulerServiceHandler) ClusterSummary(context.Context, *connect.Request[v1.ClusterSummaryRequest]) (*connect.Response[v1.ClusterSummaryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("v1.SchedulerService.ClusterSummary is not implemented"))
+}
+
+func (UnimplementedSchedulerServiceHandler) ListAccounts(context.Context, *connect.Request[v1.ListAccountsRequest]) (*connect.Response[v1.ListAccountsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("v1.SchedulerService.ListAccounts is not implemented"))
+}
+
+func (UnimplementedSchedulerServiceHandler) ListPartitions(context.Context, *connect.Request[v1.ListPartitionsRequest]) (*connect.Response[v1.ListPartitionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("v1.SchedulerService.ListPartitions is not implemented"))
+}
+
+func (UnimplementedSchedulerServiceHandler) CancelJobs(context.Context, *connect.Request[v1.CancelJobsRequest]) (*connect.Response[v1.CancelJobsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("v1.SchedulerService.CancelJobs is not implemented"))
+}
+
+func (UnimplementedSchedulerServiceHandler) ForgetNode(context.Context, *connect.Request[v1.ForgetNodeRequest]) (*connect.Response[v1.ForgetNodeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("v1.SchedulerService.ForgetNode is not implemented"))
 }

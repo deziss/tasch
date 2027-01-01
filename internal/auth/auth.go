@@ -163,10 +163,16 @@ var rolesForMethod = map[string][]Role{
 	servicePrefix + "StreamLogs":           submitterRoles,
 	servicePrefix + "ListJobs":             submitterRoles,
 	servicePrefix + "ListReservations":     submitterRoles,
+	servicePrefix + "WhoAmI":               submitterRoles,
+	servicePrefix + "ClusterSummary":       submitterRoles,
+	servicePrefix + "ListAccounts":         submitterRoles,
+	servicePrefix + "ListPartitions":       submitterRoles,
+	servicePrefix + "CancelJobs":           submitterRoles,
 
 	servicePrefix + "CordonNode":        adminRoles,
 	servicePrefix + "CreateReservation": adminRoles,
 	servicePrefix + "DeleteReservation": adminRoles,
+	servicePrefix + "ForgetNode":        adminRoles,
 
 	servicePrefix + "WatchDispatch":    nodeRoles,
 	servicePrefix + "AcknowledgeStart": nodeRoles,

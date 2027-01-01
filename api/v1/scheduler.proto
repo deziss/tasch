@@ -65,6 +65,24 @@ service SchedulerService {
   // every credential the cluster dispatched. This stream carries only the calling node's work
   // and rides the same authenticated, optionally TLS-protected connection as everything else.
   rpc WatchDispatch (WatchDispatchRequest) returns (stream DispatchMessage);
+
+  // Who the caller is, as the scheduler sees it.
+  rpc WhoAmI (WhoAmIRequest) returns (WhoAmIResponse);
+
+  // Counts and capacity for the whole cluster, without listing anything.
+  rpc ClusterSummary (ClusterSummaryRequest) returns (ClusterSummaryResponse);
+
+  // Accounts with their limits and what they use now.
+  rpc ListAccounts (ListAccountsRequest) returns (ListAccountsResponse);
+
+  // Partitions the caller may submit to.
+  rpc ListPartitions (ListPartitionsRequest) returns (ListPartitionsResponse);
+
+  // Cancels several jobs, or a whole array or distributed job, in one save.
+  rpc CancelJobs (CancelJobsRequest) returns (CancelJobsResponse);
+
+  // Removes a node that is down from the list of known nodes. Admins only.
+  rpc ForgetNode (ForgetNodeRequest) returns (ForgetNodeResponse);
 }
 
 message ClusterStatusRequest {}
@@ -289,6 +307,35 @@ message GetJobStatusResponse {
   string blocked_reason = 14;
   string partition = 15;
   string account = 16;
+
+  // What was asked for, so that the job can be run again.
+  string user = 17;
+  int32 priority = 18;
+  string requirement = 19;
+  int32 gpus_required = 20;
+  int32 cpus_required = 21;
+  int32 memory_required_mb = 22;
+  int32 walltime_seconds = 23;
+  string dependency_mode = 24;
+  repeated string env_names = 25;   // names only: the values may be secrets and are never returned
+  string array_spec = 26;           // such as "1-100%5"; empty for jobs from before v0.11.3
+  int32 num_nodes = 27;             // distributed jobs only
+  int32 master_port = 28;
+
+  int32 retry_count = 29;
+  int32 max_retries = 30;
+  int64 not_before = 31;            // when a waiting retry may start
+  repeated JobAttempt attempts = 32;  // oldest first, the last 20 at most
+  bool can_cancel = 33;             // the caller may cancel it, and it has not finished
+}
+
+message JobAttempt {
+  int64 attempt = 1;
+  string worker_node = 2;
+  int64 start_time = 3;
+  int64 end_time = 4;     // 0 while it runs
+  string outcome = 5;     // RUNNING, COMPLETED, FAILED, CANCELLED, PREEMPTED, LOST or NOT_STARTED
+  string reason = 6;
 }
 
 message LogStreamRequest {
@@ -316,6 +363,10 @@ message NodeSchedulingState {
   bool circuit_broken = 3;     // temporarily blocked after consecutive failures
   int32 running_jobs = 4;
   int32 gpus_allocated = 5;
+  int32 cpus_allocated = 6;
+  int32 memory_allocated_mb = 7;
+  bool down = 8;               // known, but not answering at the moment
+  int64 last_seen = 9;         // Unix seconds; set for a node that is down
 }
 
 message ListJobsRequest {
@@ -327,12 +378,49 @@ message ListJobsRequest {
   // receive limit, making the call fail outright rather than return a large result.
   int32 page_size = 2;     // 0 uses the server default; capped by the server maximum
   string page_token = 3;   // next_page_token from a previous response
+
+  // Everything below narrows the list further. state_filter and states may not be combined.
+  repeated string states = 5;
+  string search = 6;              // in the ID, command, user, node, partition or account; case is ignored
+  repeated string accounts = 7;
+  string partition = 8;
+  string node = 9;
+  string array_id = 10;
+  string group_id = 11;
+  int64 submitted_after = 12;     // Unix seconds, inclusive; 0 = no limit
+  int64 submitted_before = 13;    // Unix seconds, exclusive; 0 = no limit
+  int64 finished_after = 14;      // Unix seconds, inclusive; leaves out jobs that have not finished
+
+  JobSort sort = 15;
+
+  // One row per array or distributed job instead of one per task, in JobInfo.tasks.
+  bool collapse = 16;
+}
+
+enum JobSort {
+  JOB_SORT_NEWEST = 0;     // latest submit time first
+  JOB_SORT_OLDEST = 1;
+  JOB_SORT_PRIORITY = 2;   // what the scheduler prefers first
+  JOB_SORT_LONGEST = 3;    // running longest first; only for the RUNNING state
+}
+
+// Tasks of an array or distributed job by state. It counts every task the caller may see, whether or
+// not it matches the filter.
+message TaskCounts {
+  int32 total = 1;
+  int32 queued = 2;
+  int32 running = 3;
+  int32 completed = 4;
+  int32 failed = 5;
+  int32 cancelled = 6;
 }
 
 message ListJobsResponse {
   repeated JobInfo jobs = 1;
   string next_page_token = 2;  // empty when this is the last page
   int32 total_matching = 3;    // jobs matching the filter, across all pages
+
+  int64 history_since = 4;     // Unix seconds; jobs that finished before this are not listed
 }
 
 message JobInfo {
@@ -361,6 +449,8 @@ message JobInfo {
   int32 cpus_required = 17;
   int32 memory_required_mb = 18;
   int32 retry_count = 19;
+
+  TaskCounts tasks = 20;       // set on a collapsed row, which otherwise describes its newest matching task
 }
 
 message ReportResultRequest {
@@ -382,3 +472,111 @@ message ReportResultRequest {
 message ReportResultResponse {
   bool acknowledged = 1;
 }
+
+message WhoAmIRequest {}
+
+message WhoAmIResponse {
+  string name = 1;
+  string role = 2;                 // user or admin
+  bool auth_enabled = 3;           // false: everyone is the anonymous admin
+  repeated string accounts = 4;    // accounts the caller belongs to directly
+  string version = 5;              // of the scheduler
+  string job_visibility = 6;       // own or account; see the setting of the same name
+}
+
+message ClusterSummaryRequest {}
+
+message ClusterSummaryResponse {
+  // Jobs the caller may see. Finished ones are counted back to history_since.
+  int32 queued = 1;
+  int32 running = 2;
+  int32 completed = 3;
+  int32 failed = 4;
+  int32 cancelled = 5;
+  int32 failed_last_day = 6;
+  int32 waiting_over_hour = 7;
+  int64 history_since = 8;
+  bool all_jobs = 9;               // the counts cover everyone's jobs
+
+  // The whole cluster, for every caller. Capacity leaves out nodes that take no work.
+  int32 nodes_ready = 10;
+  int32 nodes_cordoned = 11;
+  int32 nodes_blocked = 12;        // by the circuit breaker
+  int32 nodes_down = 13;
+  int32 gpus_total = 14;
+  int32 gpus_allocated = 15;
+  int32 cpus_total = 16;
+  int32 cpus_allocated = 17;
+  int64 memory_total_mb = 18;
+  int64 memory_allocated_mb = 19;
+
+  string saving_error = 20;        // why the master cannot save and takes no work; empty if it can
+}
+
+message ListAccountsRequest {}
+
+message ListAccountsResponse {
+  repeated AccountInfo accounts = 1;
+}
+
+// 0 in a limit means unlimited.
+message AccountInfo {
+  string name = 1;
+  string parent = 2;
+  bool member = 3;                 // the caller belongs to it directly
+  repeated string users = 4;       // only for admins and members
+
+  // Including every account beneath it, as quotas are applied.
+  int32 running_jobs = 5;
+  int32 queued_jobs = 6;
+  int32 gpus = 7;
+  int32 cpus = 8;
+  int64 memory_mb = 9;
+
+  int32 max_running_jobs = 10;
+  int32 max_queued_jobs = 11;
+  int32 max_gpus = 12;
+  int32 max_cpus = 13;
+  int64 max_memory_mb = 14;
+}
+
+message ListPartitionsRequest {}
+
+message ListPartitionsResponse {
+  repeated PartitionInfo partitions = 1;
+}
+
+message PartitionInfo {
+  string name = 1;
+  bool is_default = 2;
+  string node_selector = 3;
+  int32 max_running_jobs = 4;
+  int32 max_walltime_seconds = 5;
+  int32 default_walltime_seconds = 6;
+  bool preemptible = 7;
+}
+
+// Exactly one of the three must be set.
+message CancelJobsRequest {
+  repeated string job_ids = 1;     // at most 1,000
+  string array_id = 2;
+  string group_id = 3;
+}
+
+message CancelJobsResponse {
+  int32 cancelled = 1;
+  int32 already_finished = 2;
+  repeated CancelFailure failures = 3;   // the first 1,000
+  int32 failed = 4;                      // how many there were
+}
+
+message CancelFailure {
+  string job_id = 1;
+  string message = 2;
+}
+
+message ForgetNodeRequest {
+  string node_name = 1;
+}
+
+message ForgetNodeResponse {}

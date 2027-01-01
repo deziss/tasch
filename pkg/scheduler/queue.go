@@ -75,6 +75,8 @@ type Job struct {
 	ArrayID            string `json:"array_id,omitempty"`
 	ArrayIndex         int    `json:"array_index,omitempty"`
 	ArrayMaxConcurrent int    `json:"array_max_concurrent,omitempty"`
+	// ArraySpec is the specification as submitted, such as "1-100%5", so the array can be run again.
+	ArraySpec string `json:"array_spec,omitempty"`
 
 	// Runtime state
 	State      string    `json:"state"`
@@ -100,6 +102,19 @@ type Job struct {
 	// AwaitingStart is set from the dispatch until the worker says it has started the job. If the
 	// master restarts in between, the dispatch may never have been sent.
 	AwaitingStart bool `json:"awaiting_start,omitempty"`
+
+	// Attempts is what became of the last maxAttempts dispatches, oldest first.
+	Attempts []Attempt `json:"attempts,omitempty"`
+}
+
+// Attempt is one dispatch of a job.
+type Attempt struct {
+	Number     int64     `json:"number"`
+	WorkerNode string    `json:"worker_node"`
+	StartTime  time.Time `json:"start_time"`
+	EndTime    time.Time `json:"end_time,omitzero"`
+	Outcome    string    `json:"outcome"` // RUNNING, COMPLETED, FAILED, CANCELLED, PREEMPTED, LOST or NOT_STARTED
+	Reason     string    `json:"reason,omitempty"`
 }
 
 // JobGroup represents a distributed training job spanning multiple nodes.

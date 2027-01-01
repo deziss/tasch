@@ -274,6 +274,36 @@ func (a *connectAPI) ReportResult(ctx context.Context, req *connect.Request[pb.R
 	return connectResult(resp, err)
 }
 
+func (a *connectAPI) WhoAmI(ctx context.Context, req *connect.Request[pb.WhoAmIRequest]) (*connect.Response[pb.WhoAmIResponse], error) {
+	resp, err := a.srv.WhoAmI(ctx, req.Msg)
+	return connectResult(resp, err)
+}
+
+func (a *connectAPI) ClusterSummary(ctx context.Context, req *connect.Request[pb.ClusterSummaryRequest]) (*connect.Response[pb.ClusterSummaryResponse], error) {
+	resp, err := a.srv.ClusterSummary(ctx, req.Msg)
+	return connectResult(resp, err)
+}
+
+func (a *connectAPI) ListAccounts(ctx context.Context, req *connect.Request[pb.ListAccountsRequest]) (*connect.Response[pb.ListAccountsResponse], error) {
+	resp, err := a.srv.ListAccounts(ctx, req.Msg)
+	return connectResult(resp, err)
+}
+
+func (a *connectAPI) ListPartitions(ctx context.Context, req *connect.Request[pb.ListPartitionsRequest]) (*connect.Response[pb.ListPartitionsResponse], error) {
+	resp, err := a.srv.ListPartitions(ctx, req.Msg)
+	return connectResult(resp, err)
+}
+
+func (a *connectAPI) CancelJobs(ctx context.Context, req *connect.Request[pb.CancelJobsRequest]) (*connect.Response[pb.CancelJobsResponse], error) {
+	resp, err := a.srv.CancelJobs(ctx, req.Msg)
+	return connectResult(resp, err)
+}
+
+func (a *connectAPI) ForgetNode(ctx context.Context, req *connect.Request[pb.ForgetNodeRequest]) (*connect.Response[pb.ForgetNodeResponse], error) {
+	resp, err := a.srv.ForgetNode(ctx, req.Msg)
+	return connectResult(resp, err)
+}
+
 // StreamLogs streams a job's log lines, which is what makes a live view in a browser possible.
 func (a *connectAPI) StreamLogs(ctx context.Context, req *connect.Request[pb.LogStreamRequest],
 	stream *connect.ServerStream[pb.LogMessage]) error {

@@ -105,21 +105,21 @@ type Config struct {
 
 // WorkspaceConfig configures the workspace provisioning and lifecycle subsystem.
 type WorkspaceConfig struct {
-	Enabled                   bool                        `yaml:"enabled"`
-	DockerBinary              string                      `yaml:"docker_binary"`
-	HomeBaseDir               string                      `yaml:"home_base_dir"`
-	DefaultImage              string                      `yaml:"default_image"`
-	AllowCustomImages         bool                        `yaml:"allow_custom_images"`
-	Images                    []WorkspaceImageConfig      `yaml:"images"`
-	DefaultTTLSeconds         int                         `yaml:"default_ttl_seconds"`
-	DefaultIdleTimeoutSeconds int                         `yaml:"default_idle_timeout_seconds"`
-	CleanupIntervalSeconds    int                         `yaml:"cleanup_interval_seconds"`
-	HostAddress               string                      `yaml:"host_address"`
-	JupyterPortStart          int                         `yaml:"jupyter_port_start"`
-	JupyterPortEnd            int                         `yaml:"jupyter_port_end"`
-	VSCodePortStart           int                         `yaml:"vscode_port_start"`
-	VSCodePortEnd             int                         `yaml:"vscode_port_end"`
-	DefaultEnv                map[string]string           `yaml:"default_env"`
+	Enabled                   bool                         `yaml:"enabled"`
+	DockerBinary              string                       `yaml:"docker_binary"`
+	HomeBaseDir               string                       `yaml:"home_base_dir"`
+	DefaultImage              string                       `yaml:"default_image"`
+	AllowCustomImages         bool                         `yaml:"allow_custom_images"`
+	Images                    []WorkspaceImageConfig       `yaml:"images"`
+	DefaultTTLSeconds         int                          `yaml:"default_ttl_seconds"`
+	DefaultIdleTimeoutSeconds int                          `yaml:"default_idle_timeout_seconds"`
+	CleanupIntervalSeconds    int                          `yaml:"cleanup_interval_seconds"`
+	HostAddress               string                       `yaml:"host_address"`
+	JupyterPortStart          int                          `yaml:"jupyter_port_start"`
+	JupyterPortEnd            int                          `yaml:"jupyter_port_end"`
+	VSCodePortStart           int                          `yaml:"vscode_port_start"`
+	VSCodePortEnd             int                          `yaml:"vscode_port_end"`
+	DefaultEnv                map[string]string            `yaml:"default_env"`
 	UserEnv                   map[string]map[string]string `yaml:"user_env"`
 }
 

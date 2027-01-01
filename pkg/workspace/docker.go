@@ -28,24 +28,24 @@ type PortMapping struct {
 
 // RunSpec describes the Docker container configuration for a workspace.
 type RunSpec struct {
-	Name       string
-	Image      string
-	WorkDir    string
-	Env        map[string]string
-	Mounts     []MountSpec
-	Ports      []PortMapping
-	GPUs       int
-	CPUs       int
-	MemoryMB   int64
-	Command    []string
-	Labels     map[string]string
+	Name     string
+	Image    string
+	WorkDir  string
+	Env      map[string]string
+	Mounts   []MountSpec
+	Ports    []PortMapping
+	GPUs     int
+	CPUs     int
+	MemoryMB int64
+	Command  []string
+	Labels   map[string]string
 }
 
 // ContainerInfo summarizes a container's runtime state from `docker inspect`.
 type ContainerInfo struct {
-	ID      string
-	Running bool
-	Status  string
+	ID       string
+	Running  bool
+	Status   string
 	ExitCode int
 }
 

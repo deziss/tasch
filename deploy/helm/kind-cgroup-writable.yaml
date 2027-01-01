@@ -1,0 +1,10 @@
+# For CI's kind cluster: a runtime handler whose containers may manage their own cgroups.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+containerdConfigPatches:
+  - |-
+    [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.cgroup-rw]
+      runtime_type = 'io.containerd.runc.v2'
+      cgroup_writable = true
+      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.cgroup-rw.options]
+        SystemdCgroup = true

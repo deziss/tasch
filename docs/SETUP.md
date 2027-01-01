@@ -592,7 +592,7 @@ data paths keep working with no further configuration. This is the setting to re
 **`strict`** adds a `pivot_root` into a rootfs assembled from read-only bind mounts. The job
 sees `readonly_paths`, `writable_paths`, a minimal `/dev`, a private `/proc`, a private `/tmp`,
 and its own writable `/workspace` — and nothing else. A job's `pwd` is `/workspace`; what it
-writes there lands in `scratch_dir/job-<id>` on the host and is removed when the job ends.
+writes there lands in `scratch_dir/job-<id>-<attempt>` on the host and is removed when the job ends.
 
 Neither mode needs root. On an unprivileged worker the sandbox is built inside a user namespace
 with the account's uid mapped to 0, so jobs report `uid=0(root)`: that is the mapping, not a

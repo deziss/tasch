@@ -112,7 +112,9 @@ func printExport(out, errOut io.Writer, opts export.Options, res *export.Result)
 	if src.Kind == export.SourceRaft {
 		_, _ = fmt.Fprintf(w, "source\tmaster %s of a cluster (%s)\n", src.NodeID, opts.Cluster.DataDir)
 		_, _ = fmt.Fprintf(w, "last entry\tterm %d, index %d\n", src.LastTerm, src.LastIndex)
-		_, _ = fmt.Fprintf(w, "snapshot\tterm %d, index %d\n", src.SnapshotTerm, src.SnapshotIndex)
+		if src.SnapshotIndex > 0 {
+			_, _ = fmt.Fprintf(w, "snapshot\tterm %d, index %d\n", src.SnapshotTerm, src.SnapshotIndex)
+		}
 	} else {
 		_, _ = fmt.Fprintf(w, "source\tsingle master (%s)\n", opts.StorePath)
 	}
@@ -127,8 +129,8 @@ func printExport(out, errOut io.Writer, opts export.Options, res *export.Result)
 		_, _ = fmt.Fprintf(out, `
 Compare the last entry with the other masters and keep the export with the highest term, then the
 highest index. Among a majority of the masters, that one holds every change the cluster agreed on.
-The disk does not record which entries were agreed on, so up to %d after the snapshot may include a
-few that were not; a new leader would have kept them as well.
+The disk does not record which entries were agreed on. The %d applied from the log may include a few
+that were not; a new leader would have kept them as well.
 Dead letters, history and user environments come from this master only.
 `, src.LastIndex-src.SnapshotIndex)
 	}

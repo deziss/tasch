@@ -1,8 +1,17 @@
 package daemon
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"sync"
 	"time"
+
+	pb "github.com/deziss/tasch/api/v1"
+	"github.com/deziss/tasch/internal/auth"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // cordonRegistry tracks nodes an operator has taken out of scheduling rotation.
@@ -81,4 +90,99 @@ func (c *cordonRegistry) Restore(entries map[string]cordonEntry) {
 	for node, entry := range entries {
 		c.entries[node] = entry
 	}
+}
+
+// CordonNode takes a node out of scheduling rotation, or returns it to service.
+//
+// Cordoning stops new dispatches while letting the jobs already running finish. Draining
+// additionally cancels them, which is what an operator wants before rebooting a machine.
+func (s *schedulerServer) CordonNode(ctx context.Context, req *pb.CordonNodeRequest) (*pb.CordonNodeResponse, error) {
+	if req.NodeName == "" {
+		return nil, status.Error(codes.InvalidArgument, "node_name is required")
+	}
+	// Taking a node out of service affects everyone's work, not just the caller's.
+	if auth.FromContext(ctx).Role != auth.RoleAdmin {
+		return nil, status.Error(codes.PermissionDenied, "cordoning a node requires an admin principal")
+	}
+
+	if !req.Cordon {
+		was, err := s.state.Uncordon(req.NodeName)
+		if err != nil {
+			return nil, leaderRedirect(s, err)
+		}
+		// The replicated log is the durable record under HA, but a single master still needs
+		// its own copy on disk, or a cordon would not survive a restart.
+		if err := s.persistCordons(); err != nil {
+			return nil, err
+		}
+		msg := "node returned to service"
+		if !was {
+			msg = "node was not cordoned"
+		}
+		slog.Info("node uncordoned", "node", req.NodeName)
+		return &pb.CordonNodeResponse{NodeName: req.NodeName, Cordoned: false, Message: msg}, nil
+	}
+
+	reason := req.Reason
+	if reason == "" {
+		reason = "cordoned by operator"
+	}
+	if err := s.state.Cordon(req.NodeName, reason, time.Now()); err != nil {
+		return nil, leaderRedirect(s, err)
+	}
+	if err := s.persistCordons(); err != nil {
+		return nil, err
+	}
+	slog.Warn("node cordoned", "node", req.NodeName, "reason", reason, "drain", req.Drain)
+
+	var cancelled int32
+	if req.Drain {
+		for _, job := range s.queue.RunningJobsOnNode(req.NodeName) {
+			job, ok, err := s.state.CancelFor(job.ID, "node "+req.NodeName+" was drained")
+			if err != nil {
+				return nil, leaderRedirect(s, err)
+			}
+			if ok {
+				cancelled++
+				s.stopAttempt(job)
+				s.appendLog(job.ID, "WARN", fmt.Sprintf("Cancelled: node %s drained (%s)", req.NodeName, reason))
+			}
+		}
+		slog.Warn("node drained", "node", req.NodeName, "jobs_cancelled", cancelled)
+	}
+
+	if err := s.confirmSaved(ctx, "node "+req.NodeName); err != nil {
+		return nil, err
+	}
+	message := "node cordoned; running jobs will finish"
+	if req.Drain {
+		message = fmt.Sprintf("node drained; %d running job(s) cancelled", cancelled)
+	}
+	return &pb.CordonNodeResponse{
+		NodeName: req.NodeName, Cordoned: true, JobsCancelled: cancelled, Message: message,
+	}, nil
+}
+
+// persistCordons writes the cordon set so it survives a restart.
+//
+// With HA on the replicated log is already durable, but a single master still needs this.
+func (s *schedulerServer) persistCordons() error {
+	if s.store == nil {
+		return nil
+	}
+	s.listMu.Lock()
+	defer s.listMu.Unlock()
+	encoded := make(map[string][]byte)
+	for node, entry := range s.cordons.Snapshot() {
+		data, err := json.Marshal(entry)
+		if err != nil {
+			continue
+		}
+		encoded[node] = data
+	}
+	if err := s.store.SaveCordons(encoded); err != nil {
+		slog.Error("could not persist cordons", "error", err)
+		return status.Errorf(codes.Unavailable, "this takes effect now but could not be saved, so a restart would undo it: %v", err)
+	}
+	return nil
 }

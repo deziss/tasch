@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 
 	pb "github.com/deziss/tasch/api/v1"
 	"github.com/deziss/tasch/internal/auth"
@@ -152,4 +153,33 @@ func (s *schedulerServer) cancelOrLog(jobID, reason string) (*scheduler.Job, boo
 		logging.Job(jobID).Error("could not cancel", "error", err)
 	}
 	return job, ok
+}
+
+func (s *schedulerServer) CancelJob(ctx context.Context, req *pb.CancelJobRequest) (*pb.CancelJobResponse, error) {
+	if err := s.requireLeader(); err != nil {
+		return nil, err
+	}
+	known, _ := s.queue.GetJob(req.JobId)
+	if err := s.mayCancel(auth.FromContext(ctx), req.JobId, known); err != nil {
+		return nil, err
+	}
+	job, ok, err := s.state.Cancel(req.JobId)
+	if err != nil {
+		return nil, leaderRedirect(s, err)
+	}
+	if ok {
+		s.stopAttempt(job)
+		s.appendLog(req.JobId, "INFO", "Job cancelled by user")
+	}
+	// Also when there was nothing to cancel: the cancel that did it may not be saved.
+	if err := s.confirmSaved(ctx, "job "+req.JobId); err != nil {
+		return nil, err
+	}
+	if !ok {
+		if job != nil {
+			return &pb.CancelJobResponse{JobId: req.JobId, Status: job.State, Message: fmt.Sprintf("Already %s", job.State)}, nil
+		}
+		return &pb.CancelJobResponse{JobId: req.JobId, Status: "NOT_FOUND", Message: "Job not found"}, nil
+	}
+	return &pb.CancelJobResponse{JobId: req.JobId, Status: "CANCELLED", Message: "Cancelled"}, nil
 }

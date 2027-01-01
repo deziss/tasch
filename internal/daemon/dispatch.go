@@ -1,8 +1,11 @@
 package daemon
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	pb "github.com/deziss/tasch/api/v1"
@@ -152,5 +155,64 @@ func (s *schedulerServer) failLostJobs(jobs []*scheduler.Job) {
 				s.queue.SetGroupState(job.GroupID, "FAILED")
 			}
 		}
+	}
+}
+
+// nodeGPUInfo reads a node's advertised GPU vendor and physical GPU count from its ClassAd.
+func nodeGPUInfo(srv *schedulerServer, nodeName string) (vendor string, totalGPUs int) {
+	for _, member := range srv.clusterMembers() {
+		if !strings.EqualFold(member.Name, nodeName) || len(member.Meta) == 0 {
+			continue
+		}
+		var ad map[string]interface{}
+		if json.Unmarshal(member.Meta, &ad) == nil {
+			if v, ok := ad["gpu_vendor"].(string); ok {
+				vendor = v
+			}
+			if c, ok := ad["gpu_count"].(float64); ok {
+				totalGPUs = int(c)
+			}
+		}
+		return vendor, totalGPUs
+	}
+	return "", 0
+}
+
+// setGPUVisibility pins the job to the physical GPU indices it was allocated, using the
+// selector variable its vendor understands.
+//
+// The indices come from the tracker, not from a 0..N-1 range: two single-GPU jobs on the same
+// node must see different devices, or they land on GPU 0 together and OOM each other while the
+// rest of the node sits idle.
+//
+// A value the submitter set explicitly always wins, so an operator can still override pinning.
+func setGPUVisibility(envVars map[string]string, vendor string, devices []int) {
+	if len(devices) == 0 {
+		return
+	}
+
+	ids := make([]string, len(devices))
+	for i, d := range devices {
+		ids[i] = strconv.Itoa(d)
+	}
+	list := strings.Join(ids, ",")
+
+	setIfAbsent := func(key, value string) {
+		if _, exists := envVars[key]; !exists {
+			envVars[key] = value
+		}
+	}
+
+	switch vendor {
+	case "intel":
+		selector := "level_zero:" + list
+		setIfAbsent("ONEAPI_DEVICE_SELECTOR", selector)
+		setIfAbsent("SYCL_DEVICE_FILTER", selector)
+	case "apple":
+		setIfAbsent("METAL_DEVICE_INDEX", list)
+	case "amd":
+		setIfAbsent("HIP_VISIBLE_DEVICES", list)
+	default:
+		setIfAbsent("CUDA_VISIBLE_DEVICES", list)
 	}
 }

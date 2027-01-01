@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"time"
@@ -107,4 +108,49 @@ func (s *schedulerServer) ListReservations(ctx context.Context, _ *pb.ListReserv
 		})
 	}
 	return &pb.ListReservationsResponse{Reservations: out}, nil
+}
+
+// persistReservations writes the reservation set so it survives a restart.
+//
+// Reservations describe planned work — a maintenance window agreed with the people who own the
+// machines. A master restart forgetting them would silently let jobs back onto nodes that are
+// about to be taken away.
+func (s *schedulerServer) persistReservations() error {
+	if s.store == nil {
+		return nil
+	}
+	s.listMu.Lock()
+	defer s.listMu.Unlock()
+	snapshot := s.reservations.Snapshot()
+	encoded := make(map[string][]byte, len(snapshot))
+	for id, r := range snapshot {
+		data, err := json.Marshal(r)
+		if err != nil {
+			slog.Error("could not encode reservation", "id", id, "error", err)
+			continue
+		}
+		encoded[id] = data
+	}
+	if err := s.store.SaveReservations(encoded); err != nil {
+		slog.Error("could not persist reservations", "error", err)
+		return status.Errorf(codes.Unavailable, "this takes effect now but could not be saved, so a restart would undo it: %v", err)
+	}
+	return nil
+}
+
+// expireReservations removes windows that have closed.
+//
+// Left behind they are only clutter, but the clutter is the kind that gets acted on: an
+// operator reading a months-old reservation has no way to tell it is spent.
+func (s *schedulerServer) expireReservations() {
+	expired := s.reservations.Expired(time.Now())
+	if len(expired) == 0 {
+		return
+	}
+	for _, id := range expired {
+		if ok, err := s.state.RemoveReservation(id); err == nil && ok {
+			slog.Info("reservation window closed", "reservation_id", id)
+		}
+	}
+	_ = s.persistReservations() // logged there, and repeated on the next expiry
 }

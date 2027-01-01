@@ -1,10 +1,14 @@
 package daemon
 
 import (
+	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	pb "github.com/deziss/tasch/api/v1"
+	"github.com/deziss/tasch/internal/store"
 )
 
 // A disk that hangs does not return errors. It must count as failing all the same.
@@ -33,4 +37,42 @@ func TestAHangingDiskStopsTheMasterFromTakingWork(t *testing.T) {
 	}
 	m.disk.heal()
 	waitUntil(t, func() bool { ok, _ := m.readiness(); return ok })
+}
+
+func TestConcurrentCordonsAndReservationsAreAllSaved(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	m := newTestMaster(t)
+	m.store = db
+	start := time.Now().Add(time.Hour).Unix()
+	const rounds, each = 20, 8
+	for round := range rounds {
+		var wg sync.WaitGroup
+		for i := range each {
+			name := fmt.Sprintf("n%d-%d", round, i)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				if _, err := m.CordonNode(adminCtx(), &pb.CordonNodeRequest{NodeName: name, Cordon: true}); err != nil {
+					t.Error(err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				if _, err := m.CreateReservation(adminCtx(), &pb.CreateReservationRequest{
+					Nodes: []string{name}, StartTime: start, EndTime: start + 3600}); err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		wg.Wait()
+		cordons, _ := db.LoadCordons()
+		reservations, _ := db.LoadReservations()
+		if want := (round + 1) * each; len(cordons) != want || len(reservations) != want {
+			t.Fatalf("round %d: %d cordons and %d reservations saved, want %d of each", round, len(cordons), len(reservations), want)
+		}
+	}
 }

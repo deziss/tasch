@@ -85,6 +85,9 @@ type schedulerServer struct {
 	// Nodes an operator has taken out of scheduling rotation.
 	cordons *ha.Cordons
 
+	// listMu is held from copying the cordons or reservations until they are saved, so that an
+	// older copy never replaces a newer one.
+	listMu sync.Mutex
 
 	// Nodes held aside for a window of time.
 	reservations *ha.Reservations
@@ -1471,6 +1474,8 @@ func (s *schedulerServer) persistReservations() error {
 	if s.store == nil {
 		return nil
 	}
+	s.listMu.Lock()
+	defer s.listMu.Unlock()
 	snapshot := s.reservations.Snapshot()
 	encoded := make(map[string][]byte, len(snapshot))
 	for id, r := range snapshot {
@@ -1512,6 +1517,8 @@ func (s *schedulerServer) persistCordons() error {
 	if s.store == nil {
 		return nil
 	}
+	s.listMu.Lock()
+	defer s.listMu.Unlock()
 	encoded := make(map[string][]byte)
 	for node, entry := range s.cordons.Snapshot() {
 		data, err := json.Marshal(entry)

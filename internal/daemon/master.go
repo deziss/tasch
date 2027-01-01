@@ -1844,6 +1844,9 @@ func schedulingTick(srv *schedulerServer) {
 	}
 	failDoomedDependents(srv)
 	dispatchGangGroups(srv)
+	if srv.persist.Err() != nil {
+		return
+	}
 
 	members := srv.clusterMembers()
 
@@ -1853,7 +1856,7 @@ func schedulingTick(srv *schedulerServer) {
 
 	// One dispatch per tick: if the top job went out, leave backfill for the next cycle so a
 	// full queue cannot starve the head.
-	if dispatchTopJob(srv, members, adm) {
+	if dispatchTopJob(srv, members, adm) || srv.persist.Err() != nil {
 		return
 	}
 
@@ -1955,6 +1958,10 @@ func dispatchGangGroups(srv *schedulerServer) {
 			continue
 		}
 		tryDispatchGroup(srv, group)
+		// Each gang would wait for the disk in vain, and hold up everything else meanwhile.
+		if srv.persist.Err() != nil {
+			return
+		}
 	}
 }
 

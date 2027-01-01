@@ -85,6 +85,10 @@ var ErrWriterClosed = errors.New("the master is shutting down")
 
 const writerRetryDelay = time.Second
 
+// stallAfter is how long one save may take before the disk counts as failing. A disk that hangs
+// returns no error, and nobody should have to wait for one.
+const stallAfter = 5 * time.Second
+
 // Writer saves scheduler changes, and tells callers when theirs are on disk.
 //
 // Changes used to go through a queue that nobody waited for, so a crash lost up to a thousand jobs
@@ -96,6 +100,7 @@ const writerRetryDelay = time.Second
 type Writer struct {
 	save       func(*Changes) error
 	retryDelay time.Duration
+	stallAfter time.Duration
 
 	// together is held for reading during a change of several steps, and for writing while the
 	// pending set is taken, so that such a change is never split over two transactions.
@@ -103,10 +108,11 @@ type Writer struct {
 
 	mu      sync.Mutex
 	pending *Changes
-	writing *Changes // being saved now, nil otherwise
-	marked  uint64   // number of the latest change
-	saved   uint64   // every change up to this number is on disk
-	err     error    // why the last save failed, nil if it worked
+	writing *Changes  // being saved now, nil otherwise
+	started time.Time // when that save began
+	marked  uint64    // number of the latest change
+	saved   uint64    // every change up to this number is on disk
+	err     error     // why the last save failed, nil if it worked
 	waiters []waiter
 	closed  bool
 
@@ -123,7 +129,7 @@ type waiter struct {
 // NewWriter starts a writer that saves through the given function.
 func NewWriter(save func(*Changes) error) *Writer {
 	w := &Writer{
-		save: save, retryDelay: writerRetryDelay, pending: newChanges(),
+		save: save, retryDelay: writerRetryDelay, stallAfter: stallAfter, pending: newChanges(),
 		wake: make(chan struct{}, 1), stop: make(chan struct{}), stopped: make(chan struct{}),
 	}
 	go w.run()
@@ -205,10 +211,15 @@ func (w *Writer) waitLocked(ctx context.Context) error {
 	}
 }
 
-// Err returns why saving fails at the moment, or nil.
+// Err returns why saving fails at the moment, or nil. A save that hangs counts as failing.
 func (w *Writer) Err() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.err == nil && w.writing != nil {
+		if took := time.Since(w.started); took > w.stallAfter {
+			return fmt.Errorf("the disk has not responded for %s", took.Round(time.Second))
+		}
+	}
 	return w.err
 }
 
@@ -269,7 +280,7 @@ func (w *Writer) flush() bool {
 		w.together.Unlock()
 		return true
 	}
-	w.pending, w.writing = newChanges(), batch
+	w.pending, w.writing, w.started = newChanges(), batch, time.Now()
 	w.mu.Unlock()
 	w.together.Unlock()
 

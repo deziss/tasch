@@ -312,3 +312,19 @@ func waitFor(t *testing.T, ok func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestASaveThatHangsCountsAsFailing(t *testing.T) {
+	d := newFakeDisk()
+	d.gate = make(chan struct{})
+	w := testWriter(t, d)
+	w.mu.Lock()
+	w.stallAfter = 50 * time.Millisecond
+	w.mu.Unlock()
+	w.Job(job("a", scheduler.StateQueued))
+	if err := w.Err(); err != nil {
+		t.Fatalf("failing at once: %v", err)
+	}
+	waitFor(t, func() bool { return w.Err() != nil })
+	close(d.gate)
+	waitFor(t, func() bool { return w.Err() == nil })
+}

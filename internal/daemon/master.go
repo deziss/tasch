@@ -1661,11 +1661,29 @@ func (s *schedulerServer) recordResult(req *pb.ReportResultRequest) {
 	delete(s.dispatchPending, req.JobId)
 	s.dispatchPendingMu.Unlock()
 
-	s.state.Complete(req.JobId, req.Success, req.Output, req.Error)
+	// Read before the change below, which clears the start time of a job that is retried.
+	dur := time.Since(job.StartTime).Seconds()
 
-	// Re-read so the state below reflects the completion just recorded.
-	if updated, stillThere := s.queue.GetJob(req.JobId); stillThere {
-		job = updated
+	// A cancellation or a walltime kill is a deliberate stop, not a transient failure: retrying
+	// it re-runs a job the user explicitly killed, and in the walltime case burns the whole
+	// limit again on each attempt.
+	retry := !req.Success && job.GroupID == "" && job.RetryCount < job.MaxRetries && isRetryable(job, req.Error)
+	retryNumber := job.RetryCount + 1
+	backoff := time.Duration(retryNumber*retryNumber*10) * time.Second
+	if retry {
+		// One step, so that the job is never saved or seen as FAILED while it waits: that would
+		// fail the jobs depending on it, and a restart would forget the retry.
+		if _, ok := s.state.Retry(req.JobId, req.Attempt, time.Now().Add(backoff), req.Output, req.Error); !ok {
+			logging.Job(req.JobId).Warn("the job changed while its result was being recorded; not retrying")
+			return
+		}
+	} else {
+		s.state.Complete(req.JobId, req.Success, req.Output, req.Error)
+
+		// Re-read so the state below reflects the completion just recorded.
+		if updated, stillThere := s.queue.GetJob(req.JobId); stillThere {
+			job = updated
+		}
 	}
 
 	// Release resource allocation. Release is keyed by job ID and idempotent, so the several
@@ -1681,35 +1699,16 @@ func (s *schedulerServer) recordResult(req *pb.ReportResultRequest) {
 	}
 
 	// Fairshare usage recording
-	dur := job.EndTime.Sub(job.StartTime).Seconds()
 	if dur > 0 {
 		// Bill by what the job held, not just how long it ran.
 		s.fairshare.RecordUsage(job.User, dur, job.CPUsRequired, job.GPUsRequired, job.MemoryRequiredMB)
 	}
 
-	// Job retry logic.
-	//
-	// A cancellation or a walltime kill is a deliberate stop, not a transient failure: retrying
-	// it re-runs a job the user explicitly killed, and in the walltime case burns the whole
-	// limit again on each attempt. Only the circuit breaker used to consult this distinction.
-	if !req.Success && job.GroupID == "" && job.RetryCount < job.MaxRetries && isRetryable(job, req.Error) {
-		nextRetryCount := job.RetryCount + 1
-		backoff := time.Duration(nextRetryCount*nextRetryCount*10) * time.Second
-		s.appendLog(req.JobId, "WARN", fmt.Sprintf("Retry %d/%d in %s", nextRetryCount, job.MaxRetries, backoff))
+	if retry {
+		s.appendLog(req.JobId, "WARN", fmt.Sprintf("Retry %d/%d in %s: %s", retryNumber, job.MaxRetries, backoff, truncate(req.Error, 200)))
 		retriesTotal.Inc()
 		logging.Job(req.JobId).Warn("scheduling retry",
-			"attempt", nextRetryCount, "max_retries", job.MaxRetries, "backoff", backoff, "error", req.Error)
-		go func(jobID string) {
-			select {
-			case <-time.After(backoff):
-				_, err := s.state.Requeue(jobID, true)
-				if err != nil {
-					logging.Job(jobID).Error("failed to requeue for retry", "error", err)
-				}
-			case <-s.ctx.Done():
-				// Master is shutting down
-			}
-		}(req.JobId)
+			"attempt", retryNumber, "max_retries", job.MaxRetries, "backoff", backoff, "error", req.Error)
 		return
 	}
 

@@ -2,7 +2,7 @@ name: Helm chart
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, 'ci-check/helm']
   pull_request:
   workflow_dispatch:
 

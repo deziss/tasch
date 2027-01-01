@@ -3,8 +3,11 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"net"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/memberlist"
 )
 
 func start(t *testing.T, name string, port int) *NodeDiscovery {
@@ -69,13 +72,51 @@ func TestAWorkerReturnsAfterTheMasterWasAway(t *testing.T) {
 func TestSeedIsPresent(t *testing.T) {
 	a, b := start(t, "a", 0), start(t, "b", 0)
 	seed := fmt.Sprintf("localhost:%d", b.list.LocalNode().Port)
-	if a.present(seed) {
+	if hasAddress(a.Members(), seed) {
 		t.Error("present before joining")
 	}
 	if err := a.Join([]string{seed}); err != nil {
 		t.Fatal(err)
 	}
-	if !a.present(seed) {
+	if !hasAddress(a.Members(), seed) {
 		t.Error("not present after joining")
+	}
+}
+
+// The library goes on changing the nodes it reports, so callers must get copies.
+func TestMembersAreCopies(t *testing.T) {
+	r := &roster{}
+	e := &eventDelegate{roster: r}
+	node := &memberlist.Node{Name: "a", Addr: net.IPv4(10, 0, 0, 1).To4(), Meta: []byte("1")}
+	e.NotifyJoin(node)
+	got := r.members()[0]
+	node.Meta[0], node.Addr[3] = '2', 2
+	if string(got.Meta) != "1" || got.Addr.String() != "10.0.0.1" {
+		t.Errorf("a returned member changed to %s %s", got.Meta, got.Addr)
+	}
+	e.NotifyUpdate(node)
+	if got := r.members()[0]; string(got.Meta) != "2" {
+		t.Errorf("after an update the metadata is %s, want 2", got.Meta)
+	}
+	e.NotifyLeave(node)
+	if n := len(r.members()); n != 0 {
+		t.Errorf("%d members after the only one left", n)
+	}
+}
+
+// Another worker can tell this one that the master is back before the master knows this one.
+func TestASeedThatWasAwayIsContactedAgain(t *testing.T) {
+	d := start(t, "worker", 0)
+	node := &memberlist.Node{Name: "master", Addr: net.IPv4(127, 0, 0, 1), Port: 7946}
+	e := &eventDelegate{roster: d.roster}
+	seeds := []string{"127.0.0.1:7946"}
+	e.NotifyJoin(node)
+	if got := d.toContact(seeds); len(got) != 0 {
+		t.Errorf("toContact = %v while the master was never away", got)
+	}
+	e.NotifyLeave(node)
+	e.NotifyJoin(node)
+	if got := d.toContact(seeds); len(got) != 1 {
+		t.Errorf("toContact = %v after the master was away, want it", got)
 	}
 }

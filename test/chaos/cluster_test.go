@@ -182,7 +182,7 @@ func (c *cluster) startWorker() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		resp, err := c.client.WorkerStatus(ctx, &pb.WorkerStatusRequest{})
-		return err == nil && resp.WorkerNodes[workerName] != "" && c.proxy.connected.Load()
+		return err == nil && resp.WorkerNodes[workerName] != "" && !resp.NodeState[workerName].GetDown() && c.proxy.connected.Load()
 	})
 }
 

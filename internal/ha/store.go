@@ -23,8 +23,12 @@ type Store interface {
 	Dispatch(jobID, node string) (*scheduler.Job, int64, bool)
 	Complete(jobID string, success bool, output, errMsg string)
 	Cancel(jobID string) (*scheduler.Job, bool)
+	// CancelFor is Cancel with the reason to record on the attempt it ends.
+	CancelFor(jobID, reason string) (*scheduler.Job, bool)
 	Requeue(jobID string, incrementRetry bool) (*scheduler.Job, error)
-	RequeueRunning(jobID string, attempt int64) (*scheduler.Job, bool)
+	// RequeueRunning puts a running job back in the queue, recording what became of its attempt.
+	// It reports false if that attempt is no longer the one running; 0 stands for any.
+	RequeueRunning(jobID string, attempt int64, outcome, reason string) (*scheduler.Job, bool)
 	// Retry puts a failed attempt back in the queue, to start no earlier than notBefore. It
 	// reports false if that attempt is no longer the one running.
 	Retry(jobID string, attempt int64, notBefore time.Time, output, errMsg string) (*scheduler.Job, bool)
@@ -83,12 +87,16 @@ func (d *Direct) Complete(jobID string, success bool, output, errMsg string) {
 
 func (d *Direct) Cancel(jobID string) (*scheduler.Job, bool) { return d.queue.Cancel(jobID) }
 
+func (d *Direct) CancelFor(jobID, reason string) (*scheduler.Job, bool) {
+	return d.queue.CancelFor(jobID, reason)
+}
+
 func (d *Direct) Requeue(jobID string, incrementRetry bool) (*scheduler.Job, error) {
 	return d.queue.Requeue(jobID, incrementRetry)
 }
 
-func (d *Direct) RequeueRunning(jobID string, attempt int64) (*scheduler.Job, bool) {
-	return d.queue.RequeueRunningJob(jobID, attempt)
+func (d *Direct) RequeueRunning(jobID string, attempt int64, outcome, reason string) (*scheduler.Job, bool) {
+	return d.queue.RequeueRunningJob(jobID, attempt, outcome, reason)
 }
 
 func (d *Direct) Retry(jobID string, attempt int64, notBefore time.Time, output, errMsg string) (*scheduler.Job, bool) {
@@ -203,8 +211,10 @@ func (r *Replicated) Complete(jobID string, success bool, output, errMsg string)
 	})
 }
 
-func (r *Replicated) Cancel(jobID string) (*scheduler.Job, bool) {
-	res, err := r.node.Apply(&Command{Type: CmdCancel, JobID: jobID})
+func (r *Replicated) Cancel(jobID string) (*scheduler.Job, bool) { return r.CancelFor(jobID, "") }
+
+func (r *Replicated) CancelFor(jobID, reason string) (*scheduler.Job, bool) {
+	res, err := r.node.Apply(&Command{Type: CmdCancel, JobID: jobID, Reason: reason})
 	if err != nil {
 		return nil, false
 	}
@@ -224,8 +234,10 @@ func (r *Replicated) Requeue(jobID string, incrementRetry bool) (*scheduler.Job,
 	return result.Job, nil
 }
 
-func (r *Replicated) RequeueRunning(jobID string, attempt int64) (*scheduler.Job, bool) {
-	res, err := r.node.Apply(&Command{Type: CmdRequeueRunning, JobID: jobID, Attempt: attempt})
+func (r *Replicated) RequeueRunning(jobID string, attempt int64, outcome, reason string) (*scheduler.Job, bool) {
+	res, err := r.node.Apply(&Command{
+		Type: CmdRequeueRunning, JobID: jobID, Attempt: attempt, Outcome: outcome, Reason: reason,
+	})
 	if err != nil {
 		return nil, false
 	}

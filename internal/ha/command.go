@@ -95,6 +95,9 @@ type Command struct {
 
 	MaxAgeSeconds float64 `json:"max_age_seconds,omitempty"`
 
+	// Outcome is what became of an attempt that is requeued, and Reason why it ended.
+	Outcome string `json:"outcome,omitempty"`
+
 	Reason string    `json:"reason,omitempty"`
 	At     time.Time `json:"at,omitempty"`
 

@@ -1352,7 +1352,7 @@ func reapUnclaimedJobs(srv *schedulerServer, orphaned []string) {
 
 		// A gang's ranks start together or not at all, and restoreGroups has given up this gang.
 		if job.AwaitingStart && job.GroupID == "" && srv.raftNode == nil {
-			srv.state.RequeueRunning(jobID, job.Attempt)
+			srv.state.RequeueRunning(jobID, job.Attempt, scheduler.AttemptNotStarted, "the master restarted before a worker started it")
 			srv.stopAttempt(job)
 			srv.appendLog(jobID, "WARN", "The master restarted before a worker started this job; requeued")
 			continue
@@ -1446,7 +1446,7 @@ func (s *schedulerServer) CordonNode(ctx context.Context, req *pb.CordonNodeRequ
 	var cancelled int32
 	if req.Drain {
 		for _, job := range s.queue.RunningJobsOnNode(req.NodeName) {
-			if job, ok := s.state.Cancel(job.ID); ok {
+			if job, ok := s.state.CancelFor(job.ID, "node "+req.NodeName+" was drained"); ok {
 				cancelled++
 				s.stopAttempt(job)
 				s.appendLog(job.ID, "WARN", fmt.Sprintf("Cancelled: node %s drained (%s)", req.NodeName, reason))
@@ -1764,7 +1764,7 @@ func (s *schedulerServer) handleGroupCompletion(groupID, completedJobID string, 
 			if jid == completedJobID {
 				continue
 			}
-			job, jOk := s.state.Cancel(jid)
+			job, jOk := s.state.CancelFor(jid, "another rank of the distributed job failed")
 			if jOk && job != nil {
 				s.stopAttempt(job)
 			}
@@ -2030,7 +2030,7 @@ func dispatchTopJob(srv *schedulerServer, members []*memberlist.Node, adm *admis
 		return false
 	}
 	if !srv.dispatchesSaved() {
-		srv.undoDispatch(job.ID, selectedNode, attempt)
+		srv.undoDispatch(job.ID, selectedNode, attempt, dispatchNotSaved)
 		return false
 	}
 
@@ -2069,7 +2069,7 @@ func backfillOntoIdleNodes(srv *schedulerServer, members []*memberlist.Node, adm
 			continue
 		}
 		if !srv.dispatchesSaved() {
-			srv.undoDispatch(job.ID, memberName, attempt)
+			srv.undoDispatch(job.ID, memberName, attempt, dispatchNotSaved)
 			return
 		}
 		logging.Job(job.ID).Info("backfilled", "node", memberName)
@@ -2229,8 +2229,12 @@ func tryDispatchGroup(srv *schedulerServer, group *scheduler.JobGroup) {
 	intact := ok && current.State == "RUNNING" && len(ranks) == len(queuedJobs)
 	if !saved || !intact {
 		defer srv.persist.Together()()
+		why := dispatchNotSaved
+		if !intact {
+			why = "the distributed job lost a rank before it started"
+		}
 		for _, rank := range ranks {
-			if !srv.undoDispatch(rank.job.ID, rank.node, rank.attempt) {
+			if !srv.undoDispatch(rank.job.ID, rank.node, rank.attempt, why) {
 				intact = false
 			}
 		}
@@ -2387,7 +2391,7 @@ func walltimeEnforcer(ctx context.Context, srv *schedulerServer) {
 					continue
 				}
 				if time.Now().After(job.StartTime.Add(time.Duration(job.WalltimeSeconds) * time.Second)) {
-					stopped, ok := srv.state.Cancel(job.ID)
+					stopped, ok := srv.state.CancelFor(job.ID, fmt.Sprintf("exceeded its walltime of %d s", job.WalltimeSeconds))
 					if !ok {
 						continue // it has just ended, or this master is not the leader
 					}
@@ -2429,7 +2433,8 @@ func dispatchTimeoutEnforcer(ctx context.Context, srv *schedulerServer) {
 				}
 				logging.Job(jobID).Warn("dispatch was never acknowledged, re-queueing")
 				srv.appendLog(jobID, "WARN", "Dispatch handshake timed out, re-queueing")
-				if _, requeued := srv.state.RequeueRunning(jobID, job.Attempt); requeued {
+				if _, requeued := srv.state.RequeueRunning(jobID, job.Attempt, scheduler.AttemptNotStarted,
+					"the worker never confirmed that it started"); requeued {
 					// It may have arrived after all, so the worker is told to stop it.
 					srv.stopAttempt(job)
 				}

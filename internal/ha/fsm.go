@@ -197,7 +197,7 @@ func (f *FSM) Apply(entry *raft.Log) interface{} {
 		return nil
 
 	case CmdCancel:
-		job, ok := f.queue.Cancel(cmd.JobID)
+		job, ok := f.queue.CancelFor(cmd.JobID, cmd.Reason)
 		return DispatchResult{Job: job, OK: ok}
 
 	case CmdRequeue:
@@ -209,7 +209,11 @@ func (f *FSM) Apply(entry *raft.Log) interface{} {
 
 	case CmdRequeueRunning:
 		// Entries from before v0.11.2 name no attempt, which means any.
-		job, ok := f.queue.RequeueRunningJob(cmd.JobID, cmd.Attempt)
+		outcome := cmd.Outcome
+		if outcome == "" {
+			outcome = scheduler.AttemptNotStarted // from before v0.11.3
+		}
+		job, ok := f.queue.RequeueRunningJob(cmd.JobID, cmd.Attempt, outcome, cmd.Reason)
 		return DispatchResult{Job: job, OK: ok}
 
 	case CmdRetry:

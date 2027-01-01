@@ -163,3 +163,30 @@ func TestAClaimForAnOldAttemptIsRefused(t *testing.T) {
 		t.Error("node-a was not told to stop")
 	}
 }
+
+// A result can arrive while the jobs of a lost worker are being failed. What the job has become in
+// the meantime must be left alone.
+func TestALostWorkerOnlyFailsWhatItWasRunning(t *testing.T) {
+	m := newTestMaster(t)
+	ids := make([]string, 3)
+	for i := range ids {
+		ids[i] = m.submit(t, adminCtx(), &pb.SubmitJobRequest{CelRequirement: "true", Command: "x"})
+		m.startJob(t, ids[i], "node-a")
+	}
+	lost := m.queue.RunningJobsOnNode("node-a")
+
+	first, _ := m.queue.GetJob(ids[0])
+	m.report(t, first, false, "exit status 1") // now waiting for its retry
+	m.state.RequeueRunning(ids[1])
+	m.startJob(t, ids[1], "node-b") // now running elsewhere
+
+	failLostJobs(m.queue, m.gpuTracker, m.persist, lost)
+	for i, want := range []string{scheduler.StateQueued, scheduler.StateRunning, scheduler.StateFailed} {
+		if j, _ := m.queue.GetJob(ids[i]); j.State != want {
+			t.Errorf("job %d is %s, want %s", i, j.State, want)
+		}
+	}
+	if n := m.queue.QueueLen(); n != 1 {
+		t.Errorf("%d jobs in the queue, want the retry only", n)
+	}
+}

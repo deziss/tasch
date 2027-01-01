@@ -2590,6 +2590,23 @@ func restoreGroups(queue *scheduler.GlobalScheduler, groups []*scheduler.JobGrou
 	}
 }
 
+// failLostJobs fails the jobs a worker was running when it left the cluster.
+func failLostJobs(queue *scheduler.GlobalScheduler, gt *gpuTracker, persist *store.Writer, jobs []*scheduler.Job) {
+	defer persist.Together()()
+	for _, job := range jobs {
+		// By now the job may have ended, be waiting for a retry, or run on another worker.
+		if !queue.FailAttempt(job.ID, job.Attempt, "worker node lost") {
+			continue
+		}
+		gt.Release(job.ID)
+		if job.GroupID != "" {
+			if group, ok := queue.GetGroup(job.GroupID); ok && group.State == "RUNNING" {
+				queue.SetGroupState(job.GroupID, "FAILED")
+			}
+		}
+	}
+}
+
 // StartMaster initializes and runs the master scheduler.
 func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 	draining := &atomic.Bool{}
@@ -2713,15 +2730,7 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 			}
 			workerLostTotal.Inc()
 			slog.Warn("worker left the cluster, failing its jobs", "node", nodeName, "jobs", len(jobs))
-			for _, job := range jobs {
-				gt.Release(job.ID)
-				queue.MarkCompleted(job.ID, false, "", "worker node lost")
-				if job.GroupID != "" {
-					if group, ok := queue.GetGroup(job.GroupID); ok && group.State == "RUNNING" {
-						queue.SetGroupState(job.GroupID, "FAILED")
-					}
-				}
-			}
+			failLostJobs(queue, gt, persist, jobs)
 		},
 	}
 

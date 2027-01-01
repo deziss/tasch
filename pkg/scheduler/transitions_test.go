@@ -228,8 +228,11 @@ func TestPruneTerminalReleasesFinishedJobs(t *testing.T) {
 			t.Fatalf("enqueue %s: %v", id, err)
 		}
 	}
-	gs.MarkCompleted("old", true, "done", "")
-	gs.MarkCompleted("recent", true, "done", "")
+	for _, id := range []string{"old", "recent"} {
+		gs.RemoveByID(id)
+		gs.MarkRunning(id, "node-1")
+		gs.MarkCompleted(id, true, "done", "")
+	}
 
 	// Age "old" past the cutoff.
 	if job, ok := gs.GetJob("old"); ok {
@@ -323,7 +326,11 @@ func TestAdoptRunningRefusesTerminalJobs(t *testing.T) {
 		set  func(*GlobalScheduler)
 	}{
 		{"cancelled", func(gs *GlobalScheduler) { gs.Cancel("j1") }},
-		{"completed", func(gs *GlobalScheduler) { gs.MarkCompleted("j1", true, "done", "") }},
+		{"completed", func(gs *GlobalScheduler) {
+			gs.RemoveByID("j1")
+			gs.MarkRunning("j1", "worker-1")
+			gs.MarkCompleted("j1", true, "done", "")
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gs := NewGlobalScheduler()
@@ -365,5 +372,17 @@ func TestAdoptRunningRemovesFromQueue(t *testing.T) {
 	if gs.QueueLen() != 0 {
 		t.Errorf("queue length = %d, want 0 — an adopted job left in the queue would be dispatched twice",
 			gs.QueueLen())
+	}
+}
+
+// A queued job marked as finished would stay on the heap, where nothing could remove it again.
+func TestMarkCompletedLeavesAQueuedJobAlone(t *testing.T) {
+	gs := NewGlobalScheduler()
+	if err := gs.Enqueue(newJob("j1")); err != nil {
+		t.Fatal(err)
+	}
+	gs.MarkCompleted("j1", false, "", "worker node lost")
+	if job, _ := gs.GetJob("j1"); job.State != StateQueued {
+		t.Errorf("state = %s, want QUEUED", job.State)
 	}
 }

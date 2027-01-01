@@ -568,21 +568,32 @@ func (gs *GlobalScheduler) RequeueRunningJob(jobID string) (*Job, bool) {
 	return job.Copy(), true
 }
 
-// MarkCompleted transitions a job to COMPLETED or FAILED state.
+// MarkCompleted ends a RUNNING job as COMPLETED or FAILED. In any other state it does nothing: a
+// queued job would stay on the heap, where it can block the jobs behind it for good.
 func (gs *GlobalScheduler) MarkCompleted(jobID string, success bool, output, errMsg string) {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
+	if job, ok := gs.jobs[jobID]; ok && job.State == StateRunning {
+		gs.completeLocked(job, success, output, errMsg)
+	}
+}
+
+// FailAttempt fails a job if the given attempt is still the one running, and reports whether it was.
+func (gs *GlobalScheduler) FailAttempt(jobID string, attempt int64, errMsg string) bool {
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
 	job, ok := gs.jobs[jobID]
-	if !ok {
-		return
+	if !ok || job.State != StateRunning || job.Attempt != attempt {
+		return false
 	}
-	if job.State == StateCancelled {
-		return
-	}
+	gs.completeLocked(job, false, "", errMsg)
+	return true
+}
+
+func (gs *GlobalScheduler) completeLocked(job *Job, success bool, output, errMsg string) {
+	job.State = StateFailed
 	if success {
 		job.State = StateCompleted
-	} else {
-		job.State = StateFailed
 	}
 	job.Output = output
 	job.Error = errMsg

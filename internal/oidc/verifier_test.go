@@ -214,6 +214,7 @@ func TestUserNames(t *testing.T) {
 		"not stated":      {"email_verified": nil},
 		"verified as odd": {"email_verified": 1},
 		"missing":         {"email": nil},
+		"without subject": {"sub": nil},
 	} {
 		if _, err := newTestVerifier(t, f, byEmail).Verify(context.Background(), f.issue(c)); !errors.Is(err, ErrInvalidToken) {
 			t.Errorf("email %s: %v", name, err)

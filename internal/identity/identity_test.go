@@ -38,6 +38,20 @@ func TestClusterWideGrant(t *testing.T) {
 	}
 }
 
+func TestWorkerStandsApart(t *testing.T) {
+	grants, err := NewGrants(RoleWorker, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := &Identity{Grants: grants}
+	if !id.Has(RoleWorker, AllAccounts) {
+		t.Error("a worker does not count as a worker")
+	}
+	if id.Has(RoleViewer, "ml") {
+		t.Error("a worker may read jobs")
+	}
+}
+
 func TestNothingGrantsNothing(t *testing.T) {
 	var none *Identity
 	if none.Has(RoleViewer, "ml") || (&Identity{}).Has(RoleViewer, "ml") {

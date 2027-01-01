@@ -69,7 +69,7 @@ func (k *cluster) token(kind Kind, node string) string {
 
 func (k *cluster) join(kind Kind, node string) *Credential {
 	k.t.Helper()
-	c, err := Join(ctx, k.token(kind, node), "tasch", kind, node, k.c.now, k.Authority.Join)
+	c, err := Join(ctx, k.token(kind, node), "tasch", kind, node, k.c.now, k.Join)
 	if err != nil {
 		k.t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func (k *cluster) renew(c *Credential) error {
 }
 
 // connect makes a real TLS connection and returns what each side thought of it.
-func connect(t *testing.T, server, client *tls.Config) (serverErr, clientErr error, state tls.ConnectionState) {
+func connect(t *testing.T, server, client *tls.Config) (state tls.ConnectionState, serverErr, clientErr error) {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -109,7 +109,8 @@ func connect(t *testing.T, server, client *tls.Config) (serverErr, clientErr err
 		// In TLS 1.3 a refused client only learns of it when it reads.
 		_, clientErr = conn.Read(make([]byte, 1))
 	}
-	return <-done, clientErr, state
+	serverErr = <-done // state is set by then
+	return state, serverErr, clientErr
 }
 
 func TestJoinOverTLS(t *testing.T) {
@@ -124,14 +125,14 @@ func TestJoinOverTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s, c, state := connect(t, server, first); s != nil || c != nil || len(state.PeerCertificates) != 0 || state.Version != tls.VersionTLS13 {
+	if state, s, c := connect(t, server, first); s != nil || c != nil || len(state.PeerCertificates) != 0 || state.Version != tls.VersionTLS13 {
 		t.Fatalf("joining connection: %v, %v", s, c)
 	}
-	worker, err := Join(ctx, token, "tasch", KindWorker, "GPU1", k.c.now, k.Authority.Join)
+	worker, err := Join(ctx, token, "tasch", KindWorker, "GPU1", k.c.now, k.Join)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, c, state := connect(t, server, ClientTLS(worker, worker.Verifier()))
+	state, s, c := connect(t, server, ClientTLS(worker, worker.Verifier()))
 	if s != nil || c != nil {
 		t.Fatalf("worker's connection: %v, %v", s, c)
 	}
@@ -161,7 +162,7 @@ func TestJoinTokenWorksOnce(t *testing.T) {
 	var joined, used atomic.Int32
 	for range 20 {
 		wg.Go(func() {
-			_, err := Join(ctx, token, "tasch", KindWorker, "w1", k.c.now, k.Authority.Join)
+			_, err := Join(ctx, token, "tasch", KindWorker, "w1", k.c.now, k.Join)
 			switch {
 			case err == nil:
 				joined.Add(1)
@@ -191,7 +192,7 @@ func TestBadJoinTokens(t *testing.T) {
 		"no secret":    strings.Join([]string{parts[0], parts[1], "", parts[3]}, "_"),
 		"no pin":       strings.Join([]string{parts[0], parts[1], parts[2], ""}, "_"),
 	} {
-		if _, err := k.Authority.Join(ctx, bad, csr); !errors.Is(err, ErrBadToken) {
+		if _, err := k.Join(ctx, bad, csr); !errors.Is(err, ErrBadToken) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -200,7 +201,7 @@ func TestBadJoinTokens(t *testing.T) {
 		t.Error("the store holds the token itself")
 	}
 	k.c.add(defaultJoinTTL)
-	if _, err := k.Authority.Join(ctx, token, csr); !errors.Is(err, ErrTokenExpired) {
+	if _, err := k.Join(ctx, token, csr); !errors.Is(err, ErrTokenExpired) {
 		t.Errorf("expired: %v", err)
 	}
 }
@@ -271,12 +272,12 @@ func TestRequestsForMoreAreRefused(t *testing.T) {
 		"huge":               bytes.Repeat([]byte{0x30}, 1<<20),
 	}
 	for name, csr := range requests {
-		if _, err := k.Authority.Join(ctx, token, csr); !errors.Is(err, ErrBadRequest) {
+		if _, err := k.Join(ctx, token, csr); !errors.Is(err, ErrBadRequest) {
 			t.Errorf("joining as %s: %v", name, err)
 		}
 	}
 	// None of them used the token up. Renewing goes through the same check.
-	w1, err := Join(ctx, token, "tasch", KindWorker, "w1", k.c.now, k.Authority.Join)
+	w1, err := Join(ctx, token, "tasch", KindWorker, "w1", k.c.now, k.Join)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,17 +294,17 @@ func TestWorkerIsNotAMaster(t *testing.T) {
 	other := k.join(KindWorker, "w2")
 
 	// As a client where a master is required, such as the Raft port.
-	s, c, _ := connect(t, ServerTLS(master, k.Verifier(), false, KindMaster), ClientTLS(worker, worker.Verifier()))
+	_, s, c := connect(t, ServerTLS(master, k.Verifier(), false, KindMaster), ClientTLS(worker, worker.Verifier()))
 	if !errors.Is(s, ErrBadCert) || c == nil {
 		t.Errorf("a worker connected to a port for masters: %v, %v", s, c)
 	}
 	// As a server that other workers take for the master.
-	if _, c, _ = connect(t, ServerTLS(worker, k.Verifier(), true, KindWorker), ClientTLS(other, other.Verifier())); !errors.Is(c, ErrBadCert) {
+	if _, _, c = connect(t, ServerTLS(worker, k.Verifier(), true, KindWorker), ClientTLS(other, other.Verifier())); !errors.Is(c, ErrBadCert) {
 		t.Errorf("a worker passed for a master: %v", c)
 	}
 	// As a server that a joining node would send its token to.
 	join, _ := JoinTLS(k.token(KindWorker, "w3"), "tasch", k.c.now)
-	if _, c, _ = connect(t, ServerTLS(worker, k.Verifier(), true, KindWorker), join); !errors.Is(c, ErrBadCert) {
+	if _, _, c = connect(t, ServerTLS(worker, k.Verifier(), true, KindWorker), join); !errors.Is(c, ErrBadCert) {
 		t.Errorf("a worker received a join token: %v", c)
 	}
 	// Even a certificate with the right usage is judged by its kind.
@@ -315,7 +316,7 @@ func TestWorkerIsNotAMaster(t *testing.T) {
 	if !errors.Is(err, ErrBadCert) {
 		t.Errorf("usage: %v", err)
 	}
-	if s, c, _ = connect(t, ServerTLS(master, k.Verifier(), false, KindMaster), ClientTLS(master, master.Verifier())); s != nil || c != nil {
+	if _, s, c = connect(t, ServerTLS(master, k.Verifier(), false, KindMaster), ClientTLS(master, master.Verifier())); s != nil || c != nil {
 		t.Errorf("a master was refused: %v, %v", s, c)
 	}
 }
@@ -325,42 +326,41 @@ func TestImpostors(t *testing.T) {
 	master, worker := k.join(KindMaster, "m1"), k.join(KindWorker, "w1")
 	evilMaster, evilWorker := evil.join(KindMaster, "m1"), evil.join(KindWorker, "w1")
 
-	if s, _, _ := connect(t, ServerTLS(master, k.Verifier(), true, KindWorker), ClientTLS(evilWorker, k.Verifier())); !errors.Is(s, ErrBadCert) {
+	if _, s, _ := connect(t, ServerTLS(master, k.Verifier(), true, KindWorker), ClientTLS(evilWorker, k.Verifier())); !errors.Is(s, ErrBadCert) {
 		t.Errorf("a worker of another CA: %v", s)
 	}
-	if _, c, _ := connect(t, ServerTLS(evilMaster, evil.Verifier(), true, KindWorker), ClientTLS(worker, worker.Verifier())); !errors.Is(c, ErrBadCert) {
+	if _, _, c := connect(t, ServerTLS(evilMaster, evil.Verifier(), true, KindWorker), ClientTLS(worker, worker.Verifier())); !errors.Is(c, ErrBadCert) {
 		t.Errorf("a master of another CA: %v", c)
 	}
 	token := k.token(KindWorker, "w2")
 	join, _ := JoinTLS(token, "tasch", k.c.now)
-	if _, c, _ := connect(t, ServerTLS(evilMaster, evil.Verifier(), true, KindWorker), join); c == nil || !strings.Contains(c.Error(), "fingerprint") {
+	if _, _, c := connect(t, ServerTLS(evilMaster, evil.Verifier(), true, KindWorker), join); c == nil || !strings.Contains(c.Error(), "fingerprint") {
 		t.Errorf("a token was sent to a master with another CA: %v", c)
 	}
 	// Showing the real, public CA certificate next to one's own does not help.
 	showy := &Credential{tls: &tls.Certificate{
 		Certificate: [][]byte{evilMaster.Leaf().Raw, k.Bundle()[0].Raw}, PrivateKey: evilMaster.tls.PrivateKey, Leaf: evilMaster.Leaf(),
 	}}
-	if _, c, _ := connect(t, ServerTLS(showy, evil.Verifier(), true, KindWorker), join); !errors.Is(c, ErrBadCert) {
+	if _, _, c := connect(t, ServerTLS(showy, evil.Verifier(), true, KindWorker), join); !errors.Is(c, ErrBadCert) {
 		t.Errorf("a master that shows the real CA: %v", c)
 	}
 	// Nor does a stolen certificate without its key.
 	wrong, _ := newKey()
 	noKey := &Credential{tls: &tls.Certificate{Certificate: worker.tls.Certificate, PrivateKey: wrong, Leaf: worker.Leaf()}}
-	if s, _, _ := connect(t, ServerTLS(master, k.Verifier(), true, KindWorker), ClientTLS(noKey, k.Verifier())); s == nil {
+	if _, s, _ := connect(t, ServerTLS(master, k.Verifier(), true, KindWorker), ClientTLS(noKey, k.Verifier())); s == nil {
 		t.Error("a certificate was accepted without its key")
 	}
-	if s, _, _ := connect(t, ServerTLS(master, k.Verifier(), false, KindWorker), &tls.Config{InsecureSkipVerify: true}); !errors.Is(s, ErrBadCert) {
+	if _, s, _ := connect(t, ServerTLS(master, k.Verifier(), false, KindWorker), &tls.Config{InsecureSkipVerify: true}); !errors.Is(s, ErrBadCert) {
 		t.Errorf("no certificate where one is required: %v", s)
 	}
 	old := ClientTLS(worker, worker.Verifier())
 	old.MinVersion, old.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
-	if s, _, _ := connect(t, ServerTLS(master, k.Verifier(), true, KindWorker), old); s == nil {
+	if _, s, _ := connect(t, ServerTLS(master, k.Verifier(), true, KindWorker), old); s == nil {
 		t.Error("TLS 1.2 was accepted")
 	}
 	// An answer that does not come from the pinned CA, for a caller that forgot JoinTLS.
-	if _, err := Join(ctx, token, "tasch", KindWorker, "w2", k.c.now, func(context.Context, string, []byte) (*Issued, error) {
-		_, csr, _ := newRequest("tasch", KindWorker, "w2")
-		return evil.Authority.Join(ctx, evil.token(KindWorker, "w2"), csr)
+	if _, err := Join(ctx, token, "tasch", KindWorker, "w2", k.c.now, func(_ context.Context, _ string, csr []byte) (*Issued, error) {
+		return evil.Join(ctx, evil.token(KindWorker, "w2"), csr)
 	}); err == nil {
 		t.Error("an answer from another CA was accepted")
 	}
@@ -407,12 +407,12 @@ func TestRevocation(t *testing.T) {
 	k := newCluster(t)
 	master, worker := k.join(KindMaster, "m1"), k.join(KindWorker, "w1")
 	server := ServerTLS(master, k.Verifier(), true, KindWorker)
-	_, _, open := connect(t, server, ClientTLS(worker, worker.Verifier()))
+	open, _, _ := connect(t, server, ClientTLS(worker, worker.Verifier()))
 	pending := k.token(KindWorker, "w1")
 	if err := k.Revoke(ctx, KindWorker, "W1", "root"); err != nil {
 		t.Fatal(err)
 	}
-	if s, c, _ := connect(t, server, ClientTLS(worker, worker.Verifier())); !errors.Is(s, ErrRevoked) || c == nil {
+	if _, s, c := connect(t, server, ClientTLS(worker, worker.Verifier())); !errors.Is(s, ErrRevoked) || c == nil {
 		t.Errorf("new connection of a revoked node: %v, %v", s, c)
 	}
 	if _, err := k.Verifier().VerifyState(ctx, &open, KindWorker); !errors.Is(err, ErrRevoked) {
@@ -421,15 +421,15 @@ func TestRevocation(t *testing.T) {
 	if err := k.renew(worker); !errors.Is(err, ErrRevoked) {
 		t.Errorf("a revoked node renewed: %v", err)
 	}
-	if _, err := Join(ctx, pending, "tasch", KindWorker, "w1", k.c.now, k.Authority.Join); !errors.Is(err, ErrBadToken) {
+	if _, err := Join(ctx, pending, "tasch", KindWorker, "w1", k.c.now, k.Join); !errors.Is(err, ErrBadToken) {
 		t.Errorf("a token from before the revocation: %v", err)
 	}
 	// Joining again with a new token works, and does not bring the old certificate back.
 	again := k.join(KindWorker, "w1")
-	if s, _, _ := connect(t, server, ClientTLS(again, again.Verifier())); s != nil {
+	if _, s, _ := connect(t, server, ClientTLS(again, again.Verifier())); s != nil {
 		t.Errorf("after joining again: %v", s)
 	}
-	if s, _, _ := connect(t, server, ClientTLS(worker, worker.Verifier())); !errors.Is(s, ErrRevoked) {
+	if _, s, _ := connect(t, server, ClientTLS(worker, worker.Verifier())); !errors.Is(s, ErrRevoked) {
 		t.Errorf("the old certificate after joining again: %v", s)
 	}
 	if err := k.renew(worker); !errors.Is(err, ErrRevoked) {
@@ -449,7 +449,7 @@ func TestRevocation(t *testing.T) {
 	// A revoked master is refused by other masters, which can ask.
 	m2 := k.join(KindMaster, "m2")
 	_ = k.Revoke(ctx, KindMaster, "m1", "root")
-	if _, c, _ := connect(t, server, ClientTLS(m2, k.Verifier())); !errors.Is(c, ErrRevoked) {
+	if _, _, c := connect(t, server, ClientTLS(m2, k.Verifier())); !errors.Is(c, ErrRevoked) {
 		t.Errorf("a master connected to a revoked one: %v", c)
 	}
 }
@@ -526,14 +526,14 @@ func TestRotationKeepsEveryNodeConnected(t *testing.T) {
 	master, worker := k.join(KindMaster, "m1"), k.join(KindWorker, "w1")
 	check := func(when string) {
 		t.Helper()
-		if s, c, _ := connect(t, ServerTLS(master, k.Verifier(), false, KindWorker), ClientTLS(worker, worker.Verifier())); s != nil || c != nil {
+		if _, s, c := connect(t, ServerTLS(master, k.Verifier(), false, KindWorker), ClientTLS(worker, worker.Verifier())); s != nil || c != nil {
 			t.Fatalf("%s: %v, %v", when, s, c)
 		}
 		join, err := JoinTLS(k.token(KindWorker, "new"), "tasch", k.c.now)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, c, _ := connect(t, ServerTLS(master, k.Verifier(), true, KindWorker), join); c != nil {
+		if _, _, c := connect(t, ServerTLS(master, k.Verifier(), true, KindWorker), join); c != nil {
 			t.Fatalf("%s: a new node cannot join: %v", when, c)
 		}
 	}

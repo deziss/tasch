@@ -210,15 +210,21 @@ func (gs *GlobalScheduler) FailQueued(jobID, reason string) (*Job, bool) {
 // 1-1000 and got 1-400 because the queue filled has no way to ask for "the rest" without
 // working out which rest, and the tasks that did land are already consuming the cluster.
 func (gs *GlobalScheduler) EnqueueBatch(jobs []*Job) error {
+	return gs.EnqueueWithLimit(jobs, gs.MaxQueueSize)
+}
+
+// EnqueueWithLimit is EnqueueBatch with the queue limit given, 0 for none, in place of
+// MaxQueueSize. A replica uses it to apply the limit the leader decided by.
+func (gs *GlobalScheduler) EnqueueWithLimit(jobs []*Job, limit int) error {
 	if len(jobs) == 0 {
 		return nil
 	}
 
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
-	if gs.MaxQueueSize > 0 && gs.queue.Len()+len(jobs) > gs.MaxQueueSize {
+	if limit > 0 && gs.queue.Len()+len(jobs) > limit {
 		return fmt.Errorf("queue full: %d jobs would exceed the limit of %d, with %d already queued",
-			len(jobs), gs.MaxQueueSize, gs.queue.Len())
+			len(jobs), limit, gs.queue.Len())
 	}
 	for _, job := range jobs {
 		if _, exists := gs.jobs[job.ID]; exists {

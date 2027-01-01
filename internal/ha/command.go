@@ -31,6 +31,7 @@ const (
 	CmdCancel            CommandType = "cancel"
 	CmdRequeue           CommandType = "requeue"
 	CmdRequeueRunning    CommandType = "requeue_running"
+	CmdRetry             CommandType = "retry"
 	CmdAdoptRunning      CommandType = "adopt_running"
 	CmdRegisterGroup     CommandType = "register_group"
 	CmdSetGroupState     CommandType = "set_group_state"
@@ -57,6 +58,12 @@ type Command struct {
 	// submitted as one entry so a replica can never hold a partial array.
 	Job  *scheduler.Job   `json:"job,omitempty"`
 	Jobs []*scheduler.Job `json:"jobs,omitempty"`
+
+	// QueueLimit is the leader's queue limit when it proposed Job or Jobs, 0 for none. Every
+	// replica applies this one rather than its own, which may differ, or may have been lowered
+	// since the entry was written: either way it would refuse jobs the leader has confirmed.
+	// It is nil in entries from before the field existed, which use the local limit as they did.
+	QueueLimit *int `json:"queue_limit,omitempty"`
 
 	JobID   string `json:"job_id,omitempty"`
 	Node    string `json:"node,omitempty"`
@@ -114,6 +121,14 @@ func DecodeCommand(data []byte) (*Command, error) {
 		return nil, fmt.Errorf("command has no type")
 	}
 	return &cmd, nil
+}
+
+// queueLimit returns the limit to apply to a submission; local is this replica's own.
+func (c *Command) queueLimit(local int) int {
+	if c.QueueLimit != nil {
+		return *c.QueueLimit
+	}
+	return local
 }
 
 // MaxAge returns the prune cutoff as a duration.

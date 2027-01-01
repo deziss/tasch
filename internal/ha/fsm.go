@@ -160,7 +160,7 @@ func (f *FSM) Apply(entry *raft.Log) interface{} {
 		if cmd.Job == nil {
 			return fmt.Errorf("enqueue command carries no job")
 		}
-		return f.queue.Enqueue(cmd.Job)
+		return f.queue.EnqueueWithLimit([]*scheduler.Job{cmd.Job}, cmd.queueLimit(f.queue.MaxQueueSize))
 
 	case CmdAddReservation:
 		if cmd.Reservation == nil {
@@ -176,7 +176,7 @@ func (f *FSM) Apply(entry *raft.Log) interface{} {
 		if len(cmd.Jobs) == 0 {
 			return fmt.Errorf("enqueue_batch command carries no jobs")
 		}
-		return f.queue.EnqueueBatch(cmd.Jobs)
+		return f.queue.EnqueueWithLimit(cmd.Jobs, cmd.queueLimit(f.queue.MaxQueueSize))
 
 	case CmdFailQueued:
 		job, ok := f.queue.FailQueued(cmd.JobID, cmd.Error)
@@ -209,6 +209,11 @@ func (f *FSM) Apply(entry *raft.Log) interface{} {
 
 	case CmdRequeueRunning:
 		job, ok := f.queue.RequeueRunningJob(cmd.JobID)
+		return DispatchResult{Job: job, OK: ok}
+
+	case CmdRetry:
+		// The leader chose the time, so every replica waits until the same moment.
+		job, ok := f.queue.Retry(cmd.JobID, cmd.Attempt, cmd.At, cmd.Output, cmd.Error)
 		return DispatchResult{Job: job, OK: ok}
 
 	case CmdAdoptRunning:

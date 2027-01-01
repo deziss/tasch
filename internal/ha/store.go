@@ -25,6 +25,9 @@ type Store interface {
 	Cancel(jobID string) (*scheduler.Job, bool)
 	Requeue(jobID string, incrementRetry bool) (*scheduler.Job, error)
 	RequeueRunning(jobID string) (*scheduler.Job, bool)
+	// Retry puts a failed attempt back in the queue, to start no earlier than notBefore. It
+	// reports false if that attempt is no longer the one running.
+	Retry(jobID string, attempt int64, notBefore time.Time, output, errMsg string) (*scheduler.Job, bool)
 	AdoptRunning(jobID, node string, attempt int64, startTime time.Time) bool
 	RegisterGroup(g *scheduler.JobGroup) error
 	SetGroupState(groupID, state string) error
@@ -86,6 +89,10 @@ func (d *Direct) Requeue(jobID string, incrementRetry bool) (*scheduler.Job, err
 
 func (d *Direct) RequeueRunning(jobID string) (*scheduler.Job, bool) {
 	return d.queue.RequeueRunningJob(jobID)
+}
+
+func (d *Direct) Retry(jobID string, attempt int64, notBefore time.Time, output, errMsg string) (*scheduler.Job, bool) {
+	return d.queue.Retry(jobID, attempt, notBefore, output, errMsg)
 }
 
 func (d *Direct) AdoptRunning(jobID, node string, attempt int64, startTime time.Time) bool {
@@ -150,13 +157,19 @@ type Replicated struct {
 // NewReplicated builds the multi-master store.
 func NewReplicated(node *Node) *Replicated { return &Replicated{node: node} }
 
+// queueLimit is this master's queue limit, sent with each submission; see Command.QueueLimit.
+func (r *Replicated) queueLimit() *int {
+	limit := r.node.fsm.queue.MaxQueueSize
+	return &limit
+}
+
 func (r *Replicated) Enqueue(job *scheduler.Job) error {
-	_, err := r.node.Apply(&Command{Type: CmdEnqueue, Job: job})
+	_, err := r.node.Apply(&Command{Type: CmdEnqueue, Job: job, QueueLimit: r.queueLimit()})
 	return err
 }
 
 func (r *Replicated) EnqueueBatch(jobs []*scheduler.Job) error {
-	_, err := r.node.Apply(&Command{Type: CmdEnqueueBatch, Jobs: jobs})
+	_, err := r.node.Apply(&Command{Type: CmdEnqueueBatch, Jobs: jobs, QueueLimit: r.queueLimit()})
 	return err
 }
 
@@ -213,6 +226,20 @@ func (r *Replicated) Requeue(jobID string, incrementRetry bool) (*scheduler.Job,
 
 func (r *Replicated) RequeueRunning(jobID string) (*scheduler.Job, bool) {
 	res, err := r.node.Apply(&Command{Type: CmdRequeueRunning, JobID: jobID})
+	if err != nil {
+		return nil, false
+	}
+	result, ok := res.(DispatchResult)
+	if !ok {
+		return nil, false
+	}
+	return result.Job, result.OK
+}
+
+func (r *Replicated) Retry(jobID string, attempt int64, notBefore time.Time, output, errMsg string) (*scheduler.Job, bool) {
+	res, err := r.node.Apply(&Command{
+		Type: CmdRetry, JobID: jobID, Attempt: attempt, At: notBefore, Output: output, Error: errMsg,
+	})
 	if err != nil {
 		return nil, false
 	}

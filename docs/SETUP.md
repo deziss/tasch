@@ -672,6 +672,11 @@ curl http://localhost:9090/ready
 
 ## High Availability
 
+> **Experimental until v0.12.** Running several masters is not yet safe for work you cannot afford
+> to lose. Replication errors are not always reported to the client, replicas can disagree after a
+> worker is lost, and Raft traffic between masters is neither encrypted nor authenticated, so keep
+> port 8300 on a private network.
+
 Off by default. A single master is a single point of failure: losing that host stops dispatch,
 submission, and status until it comes back.
 

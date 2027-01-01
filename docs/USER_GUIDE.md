@@ -254,7 +254,12 @@ All jobs persisted to `tasch.db` in the state directory: `/var/lib/tasch` (Linux
 install), `%ProgramData%\tasch` (Windows service), or `~/.tasch` for a user-local node.
 `TASCH_DATA_DIR` overrides it.
 
-Master restart restores queued jobs. Running jobs at crash time are marked FAILED.
+Jobs are saved before Tasch confirms them, so a crash of the master does not lose them. After a restart,
+queued jobs and waiting retries continue, and workers reclaim the jobs they are still running. A running
+job that no worker claims is marked FAILED, or queued again if it had never started.
+
+"The change could not be confirmed as saved" means the outcome is unknown: the job may or may not exist.
+Check the job ID in the message with `tasch jobs status` before submitting again.
 
 ---
 

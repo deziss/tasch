@@ -69,7 +69,7 @@ internal/
   store/store.go               # BoltDB persistence (jobs, groups, fairshare, dead letters)
   daemon/
     master.go                  # Scheduler, gRPC handlers, circuit breaker, multi-resource tracker,
-                               # retry, async persistence, dispatch handshake, walltime enforcer
+                               # retry, dispatch handshake, walltime enforcer
     worker.go                  # Executor, dispatch stream reconnect, gRPC keepalive, start acknowledgement
     exec_unix.go               # Unix sh -c command builder  (//go:build !windows)
     exec_windows.go            # Windows cmd.exe + Job Object confinement (//go:build windows)

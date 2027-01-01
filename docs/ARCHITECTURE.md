@@ -13,7 +13,7 @@ Single `tasch` binary operates as master, worker, or both based on config. Runs 
 ┌──────────────────────────▼────────────────────────────────┐
 │                    Master Scheduler                        │
 │                                                            │
-│  gRPC Server (8 RPCs)    ·  BoltDB Persistence (async)    │
+│  gRPC Server (8 RPCs)    ·  BoltDB, saved before reply    │
 │  Min-Heap Queue          ·  Fairshare Calculator           │
 │  CEL Matchmaker          ·  Circuit Breaker                │
 │  Gang Scheduler          ·  Multi-Resource Tracker         │
@@ -164,15 +164,24 @@ Resources are parsed from the CEL expression at submit time via `parseCELRequire
 | `fairshare` | Per-user usage counters |
 | `dead_letters` | Jobs that exhausted all retries |
 
-Write path: scheduler events → `OnJobChange`/`OnGroupChange` hooks → buffered `dbWriteChan` → dedicated goroutine → BoltDB. Hot path never blocks on disk.
+Write path: scheduler change → `OnJobChange`/`OnGroupChange` hook → `store.Writer` → BoltDB.
 
-On restart: QUEUED jobs re-enqueued, RUNNING jobs marked FAILED, groups marked FAILED, fairshare restored.
+- The hooks run under the scheduler's lock and only record the change, so they never wait for the disk.
+- The writer saves everything waiting in one transaction, always with each record's latest state. Many
+  clients therefore share one disk write.
+- Handlers call `confirmSaved` before they answer. Dispatches are saved before they are sent.
+- Changes that belong together, such as a gang's ranks and its group, are wrapped in
+  `Writer.Together` and never split over two transactions.
+- If a save fails, callers get `Unavailable` with the job ID, the writer retries every second, and until
+  it succeeds the master accepts and dispatches nothing and `/ready` returns 503.
+
+On restart: see [Master Restart](#master-restart).
 
 ## Job Retry
 
 ```
 Job fails → RetryCount < MaxRetries?
-  Yes → sleep(retryCount² × 10s) → re-enqueue as QUEUED
+  Yes → QUEUED again, not before retryCount² × 10s from now (saved, so a restart keeps it)
   No  → save to dead_letters bucket → mark FAILED
 ```
 
@@ -263,7 +272,8 @@ A master restart does not stop the cluster's work.
 3. The master adopts those jobs: it restores them to RUNNING on that node, keeps their existing
    attempt so the eventual result is not mistaken for a stale one, and re-books their CPU,
    memory, and GPU allocations.
-4. After a 90-second grace period, any job still RUNNING that no worker claimed is failed. The
+4. After a 90-second grace period, any job still RUNNING that no worker claimed is failed, or
+   queued again if no worker ever confirmed starting it. The
    test is adoption, not connectivity — a worker that reconnects without claiming a job is
    telling the master it is not running it.
 

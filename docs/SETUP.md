@@ -33,10 +33,10 @@ On Windows, `.\build.ps1` produces the same artifacts with the same flags (`-Ski
 ### From Package (.deb / .rpm)
 ```bash
 # Debian/Ubuntu
-sudo dpkg -i tasch_0.11.1_amd64.deb
+sudo dpkg -i tasch_0.11.2_amd64.deb
 
 # RHEL/CentOS/Fedora
-sudo rpm -i tasch-0.11.1-1.x86_64.rpm
+sudo rpm -i tasch-0.11.2-1.x86_64.rpm
 ```
 Binary at `/usr/bin/tasch`, config at `/etc/tasch/config.yaml`.
 
@@ -640,7 +640,7 @@ Jobs and state are persisted to `~/.tasch/tasch.db` (BoltDB). On master restart:
 - RUNNING jobs are **kept running**. Workers report what they are executing when they reconnect,
   and the master adopts those jobs — preserving their dispatch attempt so the eventual result is
   still accepted — and re-books their CPU, memory, and GPUs. A job nobody claims within 90
-  seconds is failed.
+  seconds is failed, or queued again if it had never started.
 - Cordoned nodes stay cordoned
 - Fairshare usage data is restored
 
@@ -657,7 +657,7 @@ job as able to read every other job's stored secrets.
 | Endpoint | Port | Description |
 |----------|------|-------------|
 | `/health` | 9090 | Liveness — 503 if the scheduling loop has stalled |
-| `/ready` | 9090 | Readiness — 200 with member count, queue depth, drain status |
+| `/ready` | 9090 | Readiness — 200 with member count, queue depth, drain status; 503 without workers or while changes cannot be saved |
 | `/metrics` | 9090 | Prometheus metrics |
 
 ```bash
@@ -697,7 +697,7 @@ curl http://localhost:9090/ready
 
 ## High Availability
 
-> **Experimental until v0.12.** Running several masters is not yet safe for work you cannot afford
+> **Experimental until v0.13.** Running several masters is not yet safe for work you cannot afford
 > to lose. Replication errors are not always reported to the client, replicas can disagree after a
 > worker is lost, and Raft traffic between masters is neither encrypted nor authenticated, so keep
 > port 8300 on a private network.

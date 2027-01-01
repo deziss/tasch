@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [v0.11.2] — unreleased
+
+Jobs that Tasch has confirmed are no longer lost when the master crashes or its disk fills up.
+
+### Changed — may need action
+
+- **Submitting, cancelling and reporting results wait for the disk.** They can now fail with
+  "could not be confirmed as saved", which means the outcome is unknown. The message names the job, so
+  check it before submitting again.
+- **A master that cannot save stops taking work.** It refuses submissions, dispatches nothing and
+  returns 503 from `/ready` until saving works again.
+- **A failed job with retries left is shown as `QUEUED`**, not `FAILED`, until its retry. Its status
+  includes the last error and when it will run.
+- **A master that cannot read its saved jobs refuses to start** instead of starting empty.
+- **Upgrade all masters of a multi-master cluster together.** Older ones do not know the new retry
+  command.
+
+### Fixed
+
+- The master confirmed jobs before saving them. Under load, a crash lost up to the last 1,000 confirmed
+  jobs, and with a full disk every job.
+- Waiting retries were forgotten by a restart and could not be cancelled, and jobs depending on them
+  were failed too early.
+- After a restart, a job meant to run only if another succeeded also ran if that one had failed.
+- Arrays and distributed jobs could be half saved.
+- A dispatch could be forgotten by a crash and its attempt number used again for another worker.
+- A late worker could take back a job that was already running elsewhere, and a worker leaving the
+  cluster could fail a job that was waiting for its retry, which could block the queue.
+- Lowering `max_queue_size` dropped saved jobs at the next start.
+
 ## [v0.11.1] — unreleased
 
 Closes the known ways around Tasch's own protections. Read "Changed" before upgrading.

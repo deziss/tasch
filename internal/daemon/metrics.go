@@ -181,4 +181,4 @@ func registerMetrics() {
 	)
 }
 
-// startMetricsServer is now replaced by startHealthAndMetrics in master.go
+// startMetricsServer is now replaced by startHealthAndMetrics in health.go

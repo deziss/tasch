@@ -222,7 +222,7 @@ internal/
   setup/                       # Interactive wizard
   store/store.go               # BoltDB persistence (4 buckets)
   daemon/
-    master.go                  # All scheduler logic + gRPC handlers
+    *.go                       # Master, one file per concern: submit, scheduling, dispatch, gangs, startup
     worker.go                  # Executor + dispatch stream reconnect + gRPC keepalive + handshake
     exec_unix.go               # sh -c command builder (linux/darwin/etc.)
     exec_windows.go            # cmd.exe /d /c builder (hidden window)

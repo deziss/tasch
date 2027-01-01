@@ -327,7 +327,7 @@ tasch/
 │   ├── config/                 # Config YAML + TLS + env overrides
 │   ├── setup/                  # Interactive setup wizard
 │   ├── daemon/
-│   │   ├── master.go           # Scheduler, dispatch, gang-sched, retry, circuit breaker, multi-resource tracking
+│   │   ├── *.go                # Master: submit, scheduling, dispatch, gangs, worker_protocol, loghub, startup
 │   │   ├── worker.go           # Executor, dispatch stream reconnect, gRPC keepalive, start acknowledgement
 │   │   ├── dispatch_bus.go     # Per-node dispatch routing
 │   │   ├── capped_buffer.go    # Bounded job output capture

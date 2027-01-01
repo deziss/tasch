@@ -68,7 +68,7 @@ internal/
   setup/setup.go               # Interactive wizard
   store/store.go               # BoltDB persistence (jobs, groups, fairshare, dead letters)
   daemon/
-    master.go                  # Scheduler, gRPC handlers, circuit breaker, multi-resource tracker,
+    *.go                       # Master, one file per concern: Scheduler, gRPC handlers, circuit breaker, multi-resource tracker,
                                # retry, dispatch handshake, walltime enforcer
     worker.go                  # Executor, dispatch stream reconnect, gRPC keepalive, start acknowledgement
     exec_unix.go               # Unix sh -c command builder  (//go:build !windows)
@@ -139,7 +139,7 @@ pkg/
 
 1. Detect in the appropriate platform profiler file (`profiler_linux.go`, `profiler_windows.go`, `profiler_darwin.go`)
 2. Set `gpu_vendor` string in the `Host` struct (e.g. `"intel"`)
-3. Add env var injection branch in `dispatchJob()` in `master.go`
+3. Add env var injection branch in `dispatchJob()` in `dispatch.go`
 4. Add CEL example to `docs/USER_GUIDE.md`
 
 ### Adding a new ClassAd field
@@ -151,17 +151,17 @@ pkg/
 ### Adding persistence for a new data type
 
 1. Add bucket + methods to `internal/store/store.go`
-2. Wire hook in `StartMaster()` in `internal/daemon/master.go`
+2. Wire hook in `StartMaster()` in `internal/daemon/startup.go`
 
 ### Adding a Prometheus metric
 
 1. Define in `internal/daemon/metrics.go`
 2. Register in `initMetrics()`
-3. Increment/observe in master.go handlers
+3. Increment/observe in the handler
 
 ### Adding a circuit breaker rule
 
-Modify the `shouldCountAsFailure()` function in `master.go`. Currently excludes: cancelled jobs, walltime kills, and duplicate poison-pill job IDs.
+Modify the `shouldCountAsFailure()` function in `circuit_breaker.go`. Currently excludes: cancelled jobs, walltime kills, and duplicate poison-pill job IDs.
 
 ### Adding a new platform build target
 

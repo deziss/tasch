@@ -16,14 +16,14 @@ make build && make test && make run-test
 | What | Where |
 |------|-------|
 | CLI command | `internal/cli/` |
-| gRPC RPC | `api/v1/scheduler.proto` → `make proto` → `internal/daemon/master.go` |
+| gRPC RPC | `api/v1/scheduler.proto` → `make proto` → the matching file in `internal/daemon/` |
 | ClassAd field | `pkg/profiler/profiler.go` (shared) + OS-specific profiler file |
 | GPU vendor (Linux) | `pkg/profiler/profiler_linux.go` → `detectNVIDIAGPUs()` / `detectAMDGPUs()` pattern |
 | GPU vendor (Windows) | `pkg/profiler/profiler_windows.go` → WMI query or binary probe |
 | GPU vendor (macOS) | `pkg/profiler/profiler_darwin.go` → `system_profiler` or `sysctl` |
-| GPU env binding | `internal/daemon/master.go` → `dispatchJob()` vendor switch |
+| GPU env binding | `internal/daemon/dispatch.go` → `dispatchJob()` vendor switch |
 | Worker command builder | `internal/daemon/exec_unix.go` or `exec_windows.go` |
-| Scheduler policy | `internal/daemon/master.go` → `dispatchLoop()` |
+| Scheduler policy | `internal/daemon/scheduling.go` → `dispatchLoop()` |
 | Persistence bucket | `internal/store/store.go` |
 | Prometheus metric | `internal/daemon/metrics.go` |
 | Config field | `internal/config/config.go` + `internal/setup/setup.go` |

@@ -18,17 +18,19 @@ import (
 
 // Config holds the Tasch node configuration written by `tasch setup`.
 type Config struct {
-	Role         string          `yaml:"role"` // master, worker, both
-	NodeName     string          `yaml:"node_name"`
-	MasterAddr   string          `yaml:"master_addr"` // IP/hostname of master node
-	Ports        PortConfig      `yaml:"ports"`
-	MaxQueueSize int             `yaml:"max_queue_size"` // 0 = unlimited
-	MaxRetries   int             `yaml:"max_retries"`    // default 3
-	DrainTimeout int             `yaml:"drain_timeout"`  // seconds, default 60
-	TLS          TLSConfig       `yaml:"tls"`
-	Auth         AuthConfig      `yaml:"auth"`
-	Fairshare    FairshareConfig `yaml:"fairshare"`
-	HA           HAConfig        `yaml:"ha"`
+	Role         string     `yaml:"role"` // master, worker, both
+	NodeName     string     `yaml:"node_name"`
+	MasterAddr   string     `yaml:"master_addr"` // IP/hostname of master node
+	Ports        PortConfig `yaml:"ports"`
+	MaxQueueSize int        `yaml:"max_queue_size"` // 0 = unlimited
+	MaxRetries   int        `yaml:"max_retries"`    // default 3
+	// JobHistoryDays is how long finished jobs stay in lists, searches and counts.
+	JobHistoryDays int             `yaml:"job_history_days"`
+	DrainTimeout   int             `yaml:"drain_timeout"` // seconds, default 60
+	TLS            TLSConfig       `yaml:"tls"`
+	Auth           AuthConfig      `yaml:"auth"`
+	Fairshare      FairshareConfig `yaml:"fairshare"`
+	HA             HAConfig        `yaml:"ha"`
 
 	// MasterAddrs lists every master, for clients and workers to fail over between when HA is
 	// enabled. Empty falls back to the single MasterAddr.
@@ -553,15 +555,16 @@ type TLSConfig struct {
 // DefaultConfig returns a config with sensible defaults.
 func DefaultConfig() *Config {
 	return &Config{
-		Role:         "both",
-		NodeName:     "",
-		MasterAddr:   "127.0.0.1",
-		MaxQueueSize: 10000,
-		MaxRetries:   3,
-		DrainTimeout: 60,
-		MetricsBind:  "0.0.0.0",
-		LogFormat:    "text",
-		LogLevel:     "info",
+		Role:           "both",
+		NodeName:       "",
+		MasterAddr:     "127.0.0.1",
+		MaxQueueSize:   10000,
+		MaxRetries:     3,
+		JobHistoryDays: 7,
+		DrainTimeout:   60,
+		MetricsBind:    "0.0.0.0",
+		LogFormat:      "text",
+		LogLevel:       "info",
 		// Rotation only matters when logging to a file, which is the Windows default; the numbers
 		// keep a service that runs for months under 120 MB of log.
 		LogMaxSizeMB:  20,
@@ -888,6 +891,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxRetries < 0 {
 		return fmt.Errorf("max_retries cannot be negative (got %d)", c.MaxRetries)
+	}
+	if c.JobHistoryDays < 1 || c.JobHistoryDays > 90 {
+		return fmt.Errorf("job_history_days must be between 1 and 90 (got %d)", c.JobHistoryDays)
 	}
 	if c.DrainTimeout < 0 {
 		return fmt.Errorf("drain_timeout cannot be negative (got %d)", c.DrainTimeout)

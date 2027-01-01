@@ -606,3 +606,17 @@ func TestAPIValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestJobHistoryDays(t *testing.T) {
+	if got := DefaultConfig().JobHistoryDays; got != 7 {
+		t.Errorf("default is %d days, want 7", got)
+	}
+	for days, ok := range map[int]bool{-1: false, 0: false, 1: true, 90: true, 91: false} {
+		cfg := DefaultConfig()
+		cfg.JobHistoryDays = days
+		err := cfg.Validate()
+		if ok && err != nil || !ok && (err == nil || !strings.Contains(err.Error(), "job_history_days")) {
+			t.Errorf("%d days: %v", days, err)
+		}
+	}
+}

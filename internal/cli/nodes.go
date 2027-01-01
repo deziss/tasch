@@ -7,6 +7,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"time"
 
 	pb "github.com/deziss/tasch/api/v1"
 	"github.com/deziss/tasch/internal/config"
@@ -70,15 +71,7 @@ just onboarded actually joined before submitting jobs with --os windows.`,
 				// Say plainly whether the node is taking work. An idle cluster with a full queue
 				// was previously only diagnosable by reading the master's logs.
 				state := resp.NodeState[nodeID]
-				status := "READY"
-				switch {
-				case state.GetCordoned():
-					status = "CORDONED"
-				case state.GetCircuitBroken():
-					status = "CIRCUIT-BROKEN"
-				}
-
-				fmt.Printf("Node: %s  [%s]\n", nodeID, status)
+				fmt.Printf("Node: %s  [%s]\n", nodeID, nodeStatus(state))
 				fmt.Printf("  OS: %v | Arch: %v | Cores: %v | Memory: %vMB | GPUs: %d\n",
 					p["os"], p["architecture"], p["cpu_cores"], p["total_memory_mb"], gpuCount)
 				if product := adString(p, "os_product"); product != "" {
@@ -127,6 +120,19 @@ just onboarded actually joined before submitting jobs with --os windows.`,
 	cmd.Flags().StringVar(&groupBy, "groupby", "",
 		"Summarise by attribute: os, arch, platform, os_family, os_product, os_is_server")
 	return cmd
+}
+
+// nodeStatus says whether a node is taking work, and if not, why.
+func nodeStatus(state *pb.NodeSchedulingState) string {
+	switch {
+	case state.GetDown():
+		return "DOWN since " + time.Unix(state.GetLastSeen(), 0).Format(time.DateTime)
+	case state.GetCordoned():
+		return "CORDONED"
+	case state.GetCircuitBroken():
+		return "CIRCUIT-BROKEN"
+	}
+	return "READY"
 }
 
 // groupAttributes maps --groupby onto the ClassAd key it means.
@@ -191,7 +197,7 @@ func renderGrouped(resp *pb.WorkerStatusResponse, groupBy string) error {
 		if gpu, ok := p["gpu_count"].(float64); ok {
 			g.gpus += int(gpu)
 		}
-		if state := resp.NodeState[nodeID]; state != nil && (state.GetCordoned() || state.GetCircuitBroken()) {
+		if state := resp.NodeState[nodeID]; state != nil && (state.GetDown() || state.GetCordoned() || state.GetCircuitBroken()) {
 			g.notReady++
 		}
 		if key != "os_product" {

@@ -525,6 +525,12 @@ func nodesObject(resp *pb.WorkerStatusResponse, limit int) map[string]any {
 			node["circuitBroken"] = st.GetCircuitBroken()
 			node["runningJobs"] = st.GetRunningJobs()
 			node["gpusAllocated"] = st.GetGpusAllocated()
+			node["cpusAllocated"] = st.GetCpusAllocated()
+			node["memoryAllocatedMb"] = st.GetMemoryAllocatedMb()
+			node["down"] = st.GetDown()
+			if st.GetDown() {
+				node["lastSeen"] = st.GetLastSeen()
+			}
 		}
 		nodes = append(nodes, node)
 	}

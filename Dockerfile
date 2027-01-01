@@ -30,7 +30,7 @@ RUN CGO_ENABLED=0 go build -trimpath \
     -X github.com/deziss/tasch/internal/version.BuildDate=${BUILD_DATE}" \
     -o /out/tasch ./cmd/tasch
 
-FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache ca-certificates && \
     addgroup -S tasch && adduser -S tasch -G tasch && \
     mkdir -p /etc/tasch /var/lib/tasch && chown -R tasch:tasch /var/lib/tasch

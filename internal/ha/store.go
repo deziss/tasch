@@ -1,6 +1,7 @@
 package ha
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/deziss/tasch/pkg/scheduler"
@@ -22,7 +23,9 @@ type Store interface {
 	FailQueued(jobID, reason string) (*scheduler.Job, bool)
 	Dispatch(jobID, node string) (*scheduler.Job, int64, bool)
 	Complete(jobID string, success bool, output, errMsg string)
-	Cancel(jobID string) (*scheduler.Job, bool)
+	// Cancel ends a queued or running job. It reports false, and the job as it is, if the job had
+	// already ended.
+	Cancel(jobID string) (*scheduler.Job, bool, error)
 	Requeue(jobID string, incrementRetry bool) (*scheduler.Job, error)
 	RequeueRunning(jobID string, attempt int64) (*scheduler.Job, bool)
 	// Retry puts a failed attempt back in the queue, to start no earlier than notBefore. It
@@ -81,7 +84,10 @@ func (d *Direct) Complete(jobID string, success bool, output, errMsg string) {
 	d.queue.MarkCompleted(jobID, success, output, errMsg)
 }
 
-func (d *Direct) Cancel(jobID string) (*scheduler.Job, bool) { return d.queue.Cancel(jobID) }
+func (d *Direct) Cancel(jobID string) (*scheduler.Job, bool, error) {
+	job, ok := d.queue.Cancel(jobID)
+	return job, ok, nil
+}
 
 func (d *Direct) Requeue(jobID string, incrementRetry bool) (*scheduler.Job, error) {
 	return d.queue.Requeue(jobID, incrementRetry)
@@ -203,16 +209,16 @@ func (r *Replicated) Complete(jobID string, success bool, output, errMsg string)
 	})
 }
 
-func (r *Replicated) Cancel(jobID string) (*scheduler.Job, bool) {
+func (r *Replicated) Cancel(jobID string) (*scheduler.Job, bool, error) {
 	res, err := r.node.Apply(&Command{Type: CmdCancel, JobID: jobID})
 	if err != nil {
-		return nil, false
+		return nil, false, err
 	}
 	result, ok := res.(DispatchResult)
 	if !ok {
-		return nil, false
+		return nil, false, fmt.Errorf("cancel of job %s returned %T", jobID, res)
 	}
-	return result.Job, result.OK
+	return result.Job, result.OK, nil
 }
 
 func (r *Replicated) Requeue(jobID string, incrementRetry bool) (*scheduler.Job, error) {

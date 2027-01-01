@@ -1,6 +1,7 @@
 package ha
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -173,6 +174,10 @@ func TestFollowerRejectsWrites(t *testing.T) {
 	}
 	if notLeader.LeaderID == "" {
 		t.Error("the rejection did not name the leader")
+	}
+
+	if _, _, err := NewReplicated(follower).Cancel("j1"); !errors.As(err, &ErrNotLeader{}) {
+		t.Errorf("cancel on a follower: error = %v, want ErrNotLeader", err)
 	}
 }
 

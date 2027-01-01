@@ -62,9 +62,9 @@ type mcpBackend interface {
 
 // tailLogs returns the last n log lines of a job the caller may read. It is the
 // bounded counterpart of StreamLogs, which replays the whole history and then
-// follows for as long as the client listens. It applies the same ownership rule.
+// follows for as long as the client listens. It applies the same rule.
 func (s *schedulerServer) tailLogs(ctx context.Context, jobID string, n int) ([]*pb.LogMessage, error) {
-	if _, err := s.authorizeJob(ctx, jobID); err != nil {
+	if _, err := s.viewableJob(ctx, jobID); err != nil {
 		return nil, err
 	}
 	s.logMu.Lock()

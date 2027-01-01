@@ -12,10 +12,15 @@ Jobs that Tasch has confirmed are no longer lost when the master crashes or its 
   "could not be confirmed as saved", which means the outcome is unknown. The message names the job, so
   check it before submitting again.
 - **A master that cannot save stops taking work.** It refuses submissions, dispatches nothing and
-  returns 503 from `/ready` until saving works again.
+  returns 503 from `/ready` until saving works again. A save that takes over 5 seconds counts as
+  failing.
 - **A failed job with retries left is shown as `QUEUED`**, not `FAILED`, until its retry. Its status
   includes the last error and when it will run.
-- **A master that cannot read its saved jobs refuses to start** instead of starting empty.
+- **A master whose database cannot be read refuses to start** instead of starting empty. A single
+  damaged record is still skipped and logged.
+- **A job is stopped on its worker in more cases**: when the worker drops out of the cluster but is in
+  fact still running it, when a start was never acknowledged, and when a worker reconnects with a job
+  that was cancelled or given to another one meanwhile. Such jobs used to go on running unnoticed.
 - **Upgrade all masters of a multi-master cluster together.** Older ones do not know the new retry
   command.
 
@@ -31,6 +36,16 @@ Jobs that Tasch has confirmed are no longer lost when the master crashes or its 
 - A late worker could take back a job that was already running elsewhere, and a worker leaving the
   cluster could fail a job that was waiting for its retry, which could block the queue.
 - Lowering `max_queue_size` dropped saved jobs at the next start.
+- A job could still start after its cancel was confirmed, if the cancel came while it was being
+  dispatched.
+- After the master had been away for about a minute, workers never found it again and had to be
+  restarted. They now return by themselves, and at once after a short restart.
+- A distributed job that lost a rank before it started, or was interrupted by a restart, could leave
+  other ranks queued for ever.
+- A master crash during a preemption could end the preempted job instead of delaying it.
+- When a job was retried on a worker where its previous attempt was still ending, that attempt's
+  cleanup deleted the new one's working directory and made it impossible to cancel.
+- Of several cordons or reservations made at the same moment, some could be forgotten by a restart.
 
 ## [v0.11.1] — unreleased
 

@@ -271,11 +271,16 @@ A master restart does not stop the cluster's work.
    with the attempt number from the dispatch that started them.
 3. The master adopts those jobs: it restores them to RUNNING on that node, keeps their existing
    attempt so the eventual result is not mistaken for a stale one, and re-books their CPU,
-   memory, and GPU allocations.
+   memory, and GPU allocations. It refuses a claim for an attempt that has already ended or
+   been replaced, and tells the worker to stop it.
 4. After a 90-second grace period, any job still RUNNING that no worker claimed is failed, or
-   queued again if no worker ever confirmed starting it. The
-   test is adoption, not connectivity — a worker that reconnects without claiming a job is
+   queued again if no worker ever confirmed starting it. Ranks of a distributed job are failed in
+   both cases, because they only start together. The test is adoption, not connectivity — a worker that reconnects without claiming a job is
    telling the master it is not running it.
+
+Workers also rejoin the gossip cluster when their dispatch stream reconnects, and check every 30
+seconds that they are still in touch with the master. Until a worker has rejoined, the master does
+not know its hardware and sends it nothing new.
 
 This replaces the previous behaviour, which marked every RUNNING job FAILED without contacting
 anyone. The workers kept executing regardless, so the new master's empty resource accounting

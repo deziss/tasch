@@ -65,6 +65,9 @@ func (s *Store) SaveChanges(c *Changes) error {
 			if err := put(bucketJobs, id, j); err != nil {
 				return err
 			}
+			if err := putHistory(tx, j); err != nil {
+				return fmt.Errorf("save the history of job %q: %w", id, err)
+			}
 		}
 		for id, g := range c.Groups {
 			if err := put(bucketGroups, id, g); err != nil {

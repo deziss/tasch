@@ -43,6 +43,8 @@ var ErrSchemaTooNew = errors.New("database schema is newer than this build suppo
 // Store provides BoltDB persistence for jobs, groups, and fairshare data.
 type Store struct {
 	db *bolt.DB
+
+	beforeHistoryBatch func() error // set by tests
 }
 
 // Open creates or opens a BoltDB store at the given path.
@@ -59,7 +61,7 @@ func Open(path string) (*Store, error) {
 
 	// Create buckets and establish the schema version.
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bucketJobs, bucketGroups, bucketFairshare, bucketDeadLetters, bucketMeta, bucketCordons, bucketReservations, bucketWorkspaces, bucketUserEnv} {
+		for _, b := range [][]byte{bucketJobs, bucketGroups, bucketFairshare, bucketDeadLetters, bucketMeta, bucketCordons, bucketReservations, bucketWorkspaces, bucketUserEnv, bucketHistory, bucketHistoryKeys} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}

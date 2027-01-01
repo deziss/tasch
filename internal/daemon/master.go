@@ -812,6 +812,7 @@ func (s *schedulerServer) submitArray(req *pb.SubmitJobRequest, spec *arraySpec,
 		job.ArrayID = arrayID
 		job.ArrayIndex = index
 		job.ArrayMaxConcurrent = spec.MaxConcurrent
+		job.ArraySpec = req.Array
 		// Each task needs its own environment map: they share a template, but the index is what
 		// distinguishes them, and a shared map would give every task the last one written.
 		job.EnvVars = arrayTaskEnv(req.EnvVars, arrayID, index, len(spec.Indices))

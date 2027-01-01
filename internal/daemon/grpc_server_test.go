@@ -94,7 +94,7 @@ func TestHTTPAPIReportsPanicsAsInternal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.queue = nil // any handler that reads the queue now panics
+	m.index = nil // listing jobs now panics
 	base := "http://" + startHTTPAPIOnFreePort(t, m.schedulerServer, m.cfg, authn)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

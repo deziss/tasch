@@ -38,6 +38,8 @@ Closes the known ways around Tasch's own protections. Read "Changed" before upgr
 
 - A negative GPU count crashed the master. Invalid resources are now refused, and a panic in one
   request no longer ends the process.
+- The packaged systemd unit prevented resource limits from being applied and made every sandboxed job
+  fail. If you copied the unit to `/etc/systemd/system`, or used `tasch service install`, replace it.
 - Idle workers were disconnected every few minutes with `too_many_pings`.
 - `tasch jobs logs` left open blocked the master's shutdown, and a stalled viewer could block
   scheduling. Lines written while the backlog was being sent are no longer lost.

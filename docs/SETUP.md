@@ -154,6 +154,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now tasch
 ```
 
+If you copied the unit from a version before v0.11.1, replace it: its hardening settings stopped
+resource limits and sandboxed jobs from working. Packages update it for you.
+
 ### Windows service
 
 A node started from a terminal stops when that terminal closes, which on a server reached over RDP
@@ -596,6 +599,18 @@ with the account's uid mapped to 0, so jobs report `uid=0(root)`: that is the ma
 privilege. Outside the namespace the job has exactly the rights the service account always had.
 Some distributions gate this; if `kernel.unprivileged_userns_clone` is 0, the worker says so at
 startup and names the sysctl.
+
+Ubuntu 24.04 and later block it through AppArmor instead. Allow it for Tasch alone with this profile
+in `/etc/apparmor.d/tasch`, then run `sudo apparmor_parser -r /etc/apparmor.d/tasch` and restart the
+service:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+profile tasch /usr/bin/tasch flags=(unconfined) {
+  userns,
+}
+```
 
 Two behaviours worth knowing before you turn this on:
 

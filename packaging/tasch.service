@@ -43,17 +43,17 @@ ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
-ProtectControlGroups=yes
 ProtectClock=yes
-ProtectHostname=yes
 ProtectProc=invisible
 RestrictSUIDSGID=yes
-# Namespaces are how `sandbox.mode` isolates a job, so they cannot be blocked outright — a
-# worker under `RestrictNamespaces=yes` fails every job it was told to sandbox. This is the
-# narrowest allowance that works: mnt, pid, ipc and uts build the sandbox, user is what lets an
-# unprivileged worker build it at all, and net is only used by `sandbox.network: none`.
-# Remove `user` if the worker runs as root, and `net` if you never set `network: none`.
-RestrictNamespaces=mnt pid ipc uts user net
+# Three directives are left out on purpose, because each one breaks jobs:
+#   ProtectControlGroups  makes /sys/fs/cgroup read-only, so no job gets its resource limits. The
+#                         service account can write only to the subtree delegated above anyway.
+#   ProtectHostname       stops the sandbox from naming its own UTS namespace. Without capabilities
+#                         the service cannot change the host's name either way.
+#   RestrictNamespaces    blocks clone3() whatever it allows, and that call starts every sandboxed
+#                         job inside its cgroup.
+# packaging/check-unit.sh tests this unit for real; run it after changing anything here.
 RestrictRealtime=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 LockPersonality=yes

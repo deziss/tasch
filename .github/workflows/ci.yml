@@ -183,6 +183,13 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
       - run: ./test.sh
 
+      # The runner is a throwaway VM with a real systemd, so the packaged unit can be tested as is.
+      - name: Packaged systemd unit
+        run: |
+          CGO_ENABLED=0 go build -o /tmp/tasch ./cmd/tasch
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo packaging/check-unit.sh /tmp/tasch
+
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ubuntu-latest

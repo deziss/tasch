@@ -676,6 +676,10 @@ With several masters, the state comes from the Raft data in `ha.data_dir`:
 3. Keep the other files until the import is done. Dead letters, history and user environments are
    stored per master, and each file has only its own.
 
+The output also counts commands in the log that were refused, such as a submission to a full queue.
+That is normal: the cluster refused them too. Keep `max_queue_size` as it was while the cluster ran,
+because entries from before v0.11.2 do not record it.
+
 Raft does not record on disk which of the last entries were agreed on, so the export may include a few
 that were not. A master elected as leader would have kept them too.
 

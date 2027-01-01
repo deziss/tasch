@@ -242,43 +242,34 @@ func TestReadOfflineRefusesWhatItCannotTrust(t *testing.T) {
 	tests := []struct {
 		name string
 		logs []*raft.Log
-		opts func(*OfflineOptions)
 		want []string
 	}{
-		{"entry the FSM refuses", []*raft.Log{
-			entry(t, 1, 1, now, enqueue("j1")), entry(t, 2, 1, now, enqueue("j1"))}, nil,
-			[]string{"entry 2", "term 1", "enqueue", "already exists"}},
+		{"command the FSM cannot apply", []*raft.Log{
+			entry(t, 1, 1, now, enqueue("j1")), entry(t, 2, 1, now, &Command{Type: CmdEnqueue})},
+			[]string{"entry 2", "term 1", "enqueue", "no job"}},
 		{"unknown command", []*raft.Log{
-			entry(t, 1, 1, now, &Command{Type: "from_the_future"})}, nil,
+			entry(t, 1, 1, now, &Command{Type: "from_the_future"})},
 			[]string{"entry 1", "from_the_future"}},
 		{"unreadable entry", []*raft.Log{
-			{Index: 1, Term: 1, Type: raft.LogCommand, Data: []byte("{")}}, nil,
+			{Index: 1, Term: 1, Type: raft.LogCommand, Data: []byte("{")}},
 			[]string{"entry 1", "decode"}},
-		{"unknown entry type", []*raft.Log{{Index: 1, Term: 1, Type: 99}}, nil,
+		{"unknown entry type", []*raft.Log{{Index: 1, Term: 1, Type: 99}},
 			[]string{"entry 1", "type"}},
 		{"gap", []*raft.Log{
-			entry(t, 1, 1, now, enqueue("j1")), entry(t, 3, 1, now, enqueue("j3"))}, nil,
+			entry(t, 1, 1, now, enqueue("j1")), entry(t, 3, 1, now, enqueue("j3"))},
 			[]string{"entry 2", "missing"}},
-		{"log without its beginning", []*raft.Log{entry(t, 7, 1, now, enqueue("j7"))}, nil,
+		{"log without its beginning", []*raft.Log{entry(t, 7, 1, now, enqueue("j7"))},
 			[]string{"entry 1", "missing"}},
 		{"term going backwards", []*raft.Log{
-			entry(t, 1, 3, now, enqueue("j1")), entry(t, 2, 2, now, enqueue("j2"))}, nil,
+			entry(t, 1, 3, now, enqueue("j1")), entry(t, 2, 2, now, enqueue("j2"))},
 			[]string{"entry 2", "term"}},
-		{"nothing at all", nil, nil, []string{"no Raft state"}},
-		{"queue limit of the cluster", []*raft.Log{
-			entry(t, 1, 1, now, enqueue("j1")), entry(t, 2, 1, now, enqueue("j2"))},
-			func(o *OfflineOptions) { o.MaxQueueSize = 1 },
-			[]string{"entry 2", "queue full"}},
+		{"nothing at all", nil, []string{"no Raft state"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writeLog(t, dir, tc.logs...)
-			opts := offlineOpts
-			if tc.opts != nil {
-				tc.opts(&opts)
-			}
-			_, err := ReadOffline(dir, opts)
+			_, err := ReadOffline(dir, offlineOpts)
 			if err == nil {
 				t.Fatal("no error")
 			}
@@ -376,4 +367,123 @@ func TestReadOfflineWithADamagedSnapshot(t *testing.T) {
 			t.Fatalf("err = %v, want it to name index 900", err)
 		}
 	})
+}
+
+func readLog(t *testing.T, opts OfflineOptions, logs ...*raft.Log) *OfflineState {
+	t.Helper()
+	dir := t.TempDir()
+	writeLog(t, dir, logs...)
+	st, err := ReadOffline(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+// The cluster refused these when they were new, and went on.
+func TestReadOfflineCountsWhatTheClusterRefused(t *testing.T) {
+	now := time.Now().Add(-time.Hour)
+	limit := 2
+	submit := func(id string) *Command {
+		return &Command{Type: CmdEnqueue, Job: testJob(id), QueueLimit: &limit}
+	}
+	st := readLog(t, offlineOpts,
+		entry(t, 1, 1, now, submit("j1")),
+		entry(t, 2, 1, now, submit("j1")),
+		entry(t, 3, 1, now, submit("j2")),
+		entry(t, 4, 1, now, submit("j3")),
+		entry(t, 5, 1, now, &Command{Type: CmdRequeue, JobID: "j1"}),
+		entry(t, 6, 1, now, &Command{Type: CmdCancel, JobID: "j1"}),
+		entry(t, 7, 1, now, &Command{Type: CmdRequeue, JobID: "j1"}),
+		entry(t, 8, 1, now, &Command{Type: CmdRequeue, JobID: "nobody"}),
+		entry(t, 9, 1, now, submit("j4")))
+	if st.Refused != 5 {
+		t.Errorf("refused = %d, want 5", st.Refused)
+	}
+	if len(st.Jobs) != 3 || jobByID(st.Jobs, "j3") != nil || jobByID(st.Jobs, "j4") == nil {
+		t.Errorf("jobs = %v, want j1, j2 and j4", st.Jobs)
+	}
+	if len(st.Warnings) != 0 {
+		t.Errorf("warnings = %v, want none", st.Warnings)
+	}
+}
+
+// An entry from before the limit was recorded is judged by today's configuration. If the limit was
+// lowered since, that refuses a job the cluster accepted.
+func TestReadOfflineWarnsWhenTheLimitIsAGuess(t *testing.T) {
+	now := time.Now().Add(-time.Hour)
+	opts := offlineOpts
+	opts.MaxQueueSize = 1
+	st := readLog(t, opts,
+		entry(t, 1, 1, now, &Command{Type: CmdEnqueue, Job: testJob("j1")}),
+		entry(t, 2, 1, now, &Command{Type: CmdEnqueue, Job: testJob("j2")}))
+	if st.Refused != 1 || len(st.Warnings) != 1 || !strings.Contains(st.Warnings[0], "max_queue_size") {
+		t.Errorf("refused %d, warnings %v, want one of each, naming max_queue_size", st.Refused, st.Warnings)
+	}
+}
+
+func TestReadOfflineReplaysARetry(t *testing.T) {
+	t0 := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
+	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
+	retry := func(id string, notBefore time.Time) *Command {
+		return &Command{Type: CmdRetry, JobID: id, Attempt: 1, At: notBefore, Output: "out", Error: "boom"}
+	}
+	future := time.Now().Add(time.Hour).Truncate(time.Second)
+	st := readLog(t, offlineOpts,
+		entry(t, 1, 1, t0, &Command{Type: CmdEnqueueBatch, Jobs: []*scheduler.Job{testJob("waiting"), testJob("again")}}),
+		entry(t, 2, 1, at(1), &Command{Type: CmdDispatch, JobID: "waiting", Node: "n1"}),
+		entry(t, 3, 1, at(1), &Command{Type: CmdDispatch, JobID: "again", Node: "n1"}),
+		entry(t, 4, 1, at(2), retry("waiting", future)),
+		entry(t, 5, 1, at(2), retry("again", at(3))),
+		entry(t, 6, 1, at(2), retry("again", at(9))), // a repeated report changes nothing
+		entry(t, 7, 1, at(4), &Command{Type: CmdDispatch, JobID: "again", Node: "n2"}))
+
+	w := jobByID(st.Jobs, "waiting")
+	if w == nil || w.State != scheduler.StateQueued || w.RetryCount != 1 || !w.NotBefore.Equal(future) ||
+		!w.StartTime.IsZero() || !w.EndTime.IsZero() || w.Error != "boom" {
+		t.Errorf("waiting = %+v, want it queued until %s", w, future)
+	}
+	a := jobByID(st.Jobs, "again")
+	if a == nil || a.State != scheduler.StateRunning || a.Attempt != 2 || a.RetryCount != 1 ||
+		!a.NotBefore.IsZero() || !a.StartTime.Equal(at(4)) {
+		t.Errorf("again = %+v, want its second attempt running since %s", a, at(4))
+	}
+	// Start confirmations are not in the log. Left set, the flag would tell an importer that no
+	// worker ever started the job, and it would run twice.
+	if a != nil && a.AwaitingStart {
+		t.Error("a running job is exported as awaiting its start")
+	}
+}
+
+// Dropping a failed job that another one waits for would release the one waiting.
+func TestReadOfflineKeepsDependenciesWhenPruning(t *testing.T) {
+	t0 := time.Now().Add(-48 * time.Hour)
+	child := testJob("child")
+	child.DependsOn = []string{"parent"}
+	st := readLog(t, offlineOpts,
+		entry(t, 1, 1, t0, &Command{Type: CmdEnqueue, Job: testJob("parent")}),
+		entry(t, 2, 1, t0, &Command{Type: CmdEnqueue, Job: child}),
+		entry(t, 3, 1, t0, &Command{Type: CmdCancel, JobID: "parent"}),
+		entry(t, 4, 1, t0.Add(time.Hour), &Command{Type: CmdPruneTerminal, MaxAgeSeconds: 1800}))
+	if jobByID(st.Jobs, "parent") == nil || len(st.Pruned) != 0 {
+		t.Errorf("jobs %v, pruned %v, want the parent kept", st.Jobs, st.Pruned)
+	}
+}
+
+// Before v0.11.2 a result was recorded even if the job had just been requeued. Now it is not, so
+// the job would run again after an import.
+func TestReadOfflineWarnsAboutAResultForAQueuedJob(t *testing.T) {
+	now := time.Now().Add(-time.Hour)
+	st := readLog(t, offlineOpts,
+		entry(t, 1, 1, now, &Command{Type: CmdEnqueue, Job: testJob("j1")}),
+		entry(t, 2, 1, now, &Command{Type: CmdDispatch, JobID: "j1", Node: "n1"}),
+		entry(t, 3, 1, now, &Command{Type: CmdRequeueRunning, JobID: "j1"}),
+		entry(t, 4, 1, now, &Command{Type: CmdComplete, JobID: "j1", Success: true}))
+	if j := jobByID(st.Jobs, "j1"); j == nil || j.State != scheduler.StateQueued {
+		t.Errorf("job = %+v, want it queued, as a restarted master has it", j)
+	}
+	if len(st.Warnings) != 1 || !strings.Contains(st.Warnings[0], "j1") {
+		t.Errorf("warnings = %v, want one naming j1", st.Warnings)
+	}
 }

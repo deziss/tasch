@@ -51,6 +51,8 @@ type Result struct {
 	Summary
 	Skipped  []Skipped
 	Warnings []string
+	// Refused is how many commands in a cluster's log had no effect; see ha.OfflineState.
+	Refused int
 	// Workspaces is how many workspace records were left out. They describe containers on this
 	// machine, so they mean nothing to another one, and later versions keep them in a local file.
 	Workspaces int
@@ -85,6 +87,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			SnapshotIndex: state.SnapshotIndex, SnapshotTerm: state.SnapshotTerm,
 		}
 		e.res.Warnings = append(e.res.Warnings, state.Warnings...)
+		e.res.Refused = state.Refused
 		body = func() error { return e.cluster(state) }
 	}
 

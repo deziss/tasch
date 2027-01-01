@@ -86,3 +86,13 @@ func TestMastersExportNeedsAnOutput(t *testing.T) {
 		t.Fatalf("err = %v, want it to ask for --output", err)
 	}
 }
+
+func TestPrintExportShowsRefusedCommands(t *testing.T) {
+	var out, errOut bytes.Buffer
+	res := &export.Result{Refused: 3}
+	res.Header.Source.Kind = export.SourceRaft
+	printExport(&out, &errOut, export.Options{Cluster: &export.Cluster{}}, res)
+	if !strings.Contains(out.String(), "3 command(s)") {
+		t.Errorf("output %q does not show the refused commands", out.String())
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,7 +55,11 @@ type OfflineState struct {
 	Cordons      map[string]CordonEntry
 	Reservations map[string]Reservation
 
-	// Warnings describe damage that did not affect the result.
+	// Refused is how many commands in the log the scheduler turned down, such as a submission to a
+	// full queue. They changed nothing in the running cluster either.
+	Refused int
+
+	// Warnings describe what the operator should check.
 	Warnings []string
 
 	log *boltstore.BoltStore
@@ -66,7 +71,8 @@ func (s *OfflineState) Close() error { return s.log.Close() }
 // ReadOffline rebuilds the replicated state of a stopped master from dataDir, writing nothing.
 //
 // It loads the newest readable snapshot and applies the log after it. Anything that leaves the
-// result in doubt is an error: a gap, an entry that cannot be read, one the state machine refuses.
+// result in doubt is an error: a gap, an entry that cannot be read, a command it does not know. What
+// the scheduler refuses is counted instead, since the running cluster refused it too.
 func ReadOffline(dataDir string, opts OfflineOptions) (_ *OfflineState, err error) {
 	path := filepath.Join(dataDir, "raft.db")
 	if err := store.CheckBoltFile(path); err != nil {
@@ -112,6 +118,8 @@ func ReadOffline(dataDir string, opts OfflineOptions) (_ *OfflineState, err erro
 	}
 
 	st.Jobs, st.Pruned = r.split()
+	st.Refused = r.refused
+	st.Warnings = append(st.Warnings, r.warnings(st.Jobs, opts.MaxQueueSize)...)
 	st.Groups = r.fsm.queue.ListGroups()
 	st.Usage = r.fsm.fairshare.Snapshot()
 	st.Cordons = r.fsm.cordons.Snapshot()
@@ -260,6 +268,10 @@ type replay struct {
 	finished     map[string]time.Time // finished jobs in memory and when they ended
 	expired      map[string]bool      // pruned by the cluster, still in the queue object
 	pruned       []*scheduler.Job     // pruned by the cluster, removed from the queue object
+
+	refused    int
+	limitGuess int             // refused by a queue limit the entry does not state
+	late       map[string]bool // jobs whose last command was a result that came while they were queued
 }
 
 // stamp pairs a time the FSM took from the clock with the time it stands for.
@@ -277,6 +289,7 @@ func newReplay(opts OfflineOptions) *replay {
 		ends:     map[string]stamp{},
 		finished: map[string]time.Time{},
 		expired:  map[string]bool{},
+		late:     map[string]bool{},
 	}
 }
 
@@ -336,19 +349,54 @@ func (r *replay) apply(entry *raft.Log) error {
 	}
 
 	ids := commandJobs(cmd)
+	if slices.ContainsFunc(ids, func(id string) bool { return r.expired[id] }) {
+		r.dropExpired()
+	}
 	for _, id := range ids {
-		if r.expired[id] {
-			r.dropExpired()
-			break
+		delete(r.late, id)
+	}
+	if cmd.Type == CmdComplete {
+		if job, ok := r.fsm.queue.GetJob(cmd.JobID); ok && job.State == scheduler.StateQueued {
+			r.late[job.ID] = true
 		}
 	}
+
 	if err, failed := r.fsm.Apply(entry).(error); failed {
-		return fmt.Errorf("%s: %w", cmd.Type, err)
+		var refusal scheduler.Refusal
+		if !errors.As(err, &refusal) {
+			return fmt.Errorf("%s: %w", cmd.Type, err)
+		}
+		r.refused++
+		if refusal == scheduler.ErrQueueFull && cmd.QueueLimit == nil {
+			r.limitGuess++
+		}
 	}
 	for _, id := range ids {
 		r.observe(id, at)
 	}
 	return nil
+}
+
+// warnings names the places where the cluster may have decided differently than this replay.
+func (r *replay) warnings(jobs []*scheduler.Job, limit int) []string {
+	var out []string
+	if r.limitGuess > 0 {
+		out = append(out, fmt.Sprintf("%d submission(s) from before v0.11.2 exceed max_queue_size (%d) and were "+
+			"left out; if it was higher when they were made, set it back and export again", r.limitGuess, limit))
+	}
+	// Before v0.11.2 such a result ended the job; see scheduler.MarkCompleted.
+	var ids []string
+	for _, job := range jobs {
+		if r.late[job.ID] && job.State == scheduler.StateQueued {
+			ids = append(ids, job.ID)
+		}
+	}
+	if len(ids) > 0 {
+		sort.Strings(ids)
+		out = append(out, fmt.Sprintf("%d queued job(s) had already reported a result and will run again: %s",
+			len(ids), strings.Join(ids, ", ")))
+	}
+	return out
 }
 
 // commandJobs lists the jobs a command can change.
@@ -395,7 +443,11 @@ func (r *replay) correct(stamps map[string]stamp, id string, value, at time.Time
 	}
 }
 
+// fix corrects what a replay cannot get right by itself.
 func (r *replay) fix(job *scheduler.Job) {
+	// Start confirmations are not in the log, so the flag would be set on every running job and say
+	// that no worker had started it. The masters of a cluster ignore it for the same reason.
+	job.AwaitingStart = false
 	if s, ok := r.starts[job.ID]; ok {
 		job.StartTime = s.actual
 	}
@@ -409,8 +461,24 @@ func (r *replay) fix(job *scheduler.Job) {
 // The jobs are only marked, because rebuilding the queue for each of thousands of prune entries
 // would be slow. They are removed before the next command that names one of them.
 func (r *replay) prune(cutoff time.Time) {
+	var old []string
 	for id, ended := range r.finished {
 		if ended.IsZero() || !ended.After(cutoff) {
+			old = append(old, id)
+		}
+	}
+	if len(old) == 0 {
+		return
+	}
+	// As in scheduler.PruneTerminal: without it, a job waiting for a failed one would be released.
+	needed := map[string]bool{}
+	for _, job := range r.fsm.queue.QueuedJobs() {
+		for _, id := range job.DependsOn {
+			needed[id] = true
+		}
+	}
+	for _, id := range old {
+		if !needed[id] {
 			r.expired[id] = true
 			delete(r.finished, id)
 		}

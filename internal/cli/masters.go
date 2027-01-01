@@ -115,6 +115,9 @@ func printExport(out, errOut io.Writer, opts export.Options, res *export.Result)
 		if src.SnapshotIndex > 0 {
 			_, _ = fmt.Fprintf(w, "snapshot\tterm %d, index %d\n", src.SnapshotTerm, src.SnapshotIndex)
 		}
+		if res.Refused > 0 {
+			_, _ = fmt.Fprintf(w, "refused\t%d command(s) in the log, as in the running cluster\n", res.Refused)
+		}
 	} else {
 		_, _ = fmt.Fprintf(w, "source\tsingle master (%s)\n", opts.StorePath)
 	}

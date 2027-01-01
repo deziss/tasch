@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,9 @@ func TestExportOfAStoppedClusterMaster(t *testing.T) {
 	check(repl.Enqueue(&scheduler.Job{ID: "in-snapshot"}))
 	node.TakeSnapshot(t)
 	check(repl.Enqueue(&scheduler.Job{ID: "in-log"}))
+	if err := repl.Enqueue(&scheduler.Job{ID: "in-log"}); !errors.Is(err, scheduler.ErrJobExists) {
+		t.Fatalf("duplicate: err = %v, want ErrJobExists", err)
+	}
 	check(node.Shutdown())
 
 	dbPath := filepath.Join(dir, "tasch.db")
@@ -60,6 +64,10 @@ func TestExportOfAStoppedClusterMaster(t *testing.T) {
 	}
 	res, err := export.Run(context.Background(), opts)
 	check(err)
+
+	if res.Refused != 1 {
+		t.Errorf("refused = %d, want the duplicate", res.Refused)
+	}
 
 	got := map[string]string{}
 	sum, err := export.ReadFile(opts.Output, func(r export.Record) error {

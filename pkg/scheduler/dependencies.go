@@ -179,9 +179,9 @@ func (gs *GlobalScheduler) DoomedQueued() map[string]string {
 // eligible. It reports whether the job was queued to begin with.
 func (gs *GlobalScheduler) FailQueued(jobID, reason string) (*Job, bool) {
 	gs.mu.Lock()
+	defer gs.mu.Unlock()
 	job, ok := gs.jobs[jobID]
 	if !ok || job.State != StateQueued {
-		gs.mu.Unlock()
 		return nil, false
 	}
 	if job.index >= 0 && job.index < gs.queue.Len() {
@@ -190,11 +190,8 @@ func (gs *GlobalScheduler) FailQueued(jobID, reason string) (*Job, bool) {
 	job.State = StateFailed
 	job.Error = reason
 	job.EndTime = time.Now()
-	snapshot := job.Copy()
-	gs.mu.Unlock()
-
-	gs.notifyJobChange(snapshot)
-	return snapshot, true
+	gs.notifyJobChangeLocked(job)
+	return job.Copy(), true
 }
 
 // EnqueueBatch adds several jobs as one unit, which is how an array is submitted.
@@ -208,29 +205,24 @@ func (gs *GlobalScheduler) EnqueueBatch(jobs []*Job) error {
 	}
 
 	gs.mu.Lock()
+	defer gs.mu.Unlock()
 	if gs.MaxQueueSize > 0 && gs.queue.Len()+len(jobs) > gs.MaxQueueSize {
-		gs.mu.Unlock()
 		return fmt.Errorf("queue full: %d jobs would exceed the limit of %d, with %d already queued",
 			len(jobs), gs.MaxQueueSize, gs.queue.Len())
 	}
 	for _, job := range jobs {
 		if _, exists := gs.jobs[job.ID]; exists {
-			gs.mu.Unlock()
 			return fmt.Errorf("job %s already exists", job.ID)
 		}
 	}
 
-	snapshots := make([]*Job, 0, len(jobs))
 	for _, job := range jobs {
 		job.State = StateQueued
 		gs.jobs[job.ID] = job
 		heap.Push(&gs.queue, job)
-		snapshots = append(snapshots, job.Copy())
 	}
-	gs.mu.Unlock()
-
-	for _, snapshot := range snapshots {
-		gs.notifyJobChange(snapshot)
+	for _, job := range jobs {
+		gs.notifyJobChangeLocked(job)
 	}
 	return nil
 }

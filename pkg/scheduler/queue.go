@@ -181,7 +181,13 @@ type GlobalScheduler struct {
 	groups       map[string]*JobGroup
 	MaxQueueSize int // 0 = unlimited
 
-	// Persistence hooks (called outside lock via deferred calls)
+	// Persistence hooks. They run while mu is held, in the order the changes happen, and each
+	// gets its own snapshot. Called after unlocking, two changes to one job could reach the hook
+	// in the wrong order, and the older state was then saved over the newer one.
+	//
+	// A hook must therefore return quickly, and must not block or call back into the scheduler:
+	// anything that waits for mu, here or in another goroutine the hook waits on, deadlocks.
+	// Set both before the scheduler is in use.
 	OnJobChange   func(job *Job)
 	OnGroupChange func(group *JobGroup)
 }
@@ -201,23 +207,20 @@ func NewGlobalScheduler() *GlobalScheduler {
 // Returns error if queue is full.
 func (gs *GlobalScheduler) Enqueue(job *Job) error {
 	gs.mu.Lock()
+	defer gs.mu.Unlock()
 	if gs.MaxQueueSize > 0 && gs.queue.Len() >= gs.MaxQueueSize {
-		gs.mu.Unlock()
 		return fmt.Errorf("queue full (%d jobs)", gs.MaxQueueSize)
 	}
 	// Reject a duplicate ID rather than overwriting. Both gs.jobs and the BoltDB bucket were
 	// last-write-wins, so a collision silently cross-linked two users' jobs: results, logs, and
 	// resource releases landed on the wrong one.
 	if _, exists := gs.jobs[job.ID]; exists {
-		gs.mu.Unlock()
 		return fmt.Errorf("job %s already exists", job.ID)
 	}
 	job.State = StateQueued
 	gs.jobs[job.ID] = job
 	heap.Push(&gs.queue, job)
-	snapshot := job.Copy()
-	gs.mu.Unlock()
-	gs.notifyJobChange(snapshot)
+	gs.notifyJobChangeLocked(job)
 	return nil
 }
 
@@ -322,43 +325,30 @@ func (gs *GlobalScheduler) RemoveByID(jobID string) *Job {
 // Cancel removes a job from the queue if QUEUED, or marks it CANCELLED if RUNNING.
 func (gs *GlobalScheduler) Cancel(jobID string) (*Job, bool) {
 	gs.mu.Lock()
+	defer gs.mu.Unlock()
 
 	job, exists := gs.jobs[jobID]
 	if !exists {
-		gs.mu.Unlock()
 		return nil, false
 	}
-
-	switch job.State {
-	case StateQueued:
-		if job.index >= 0 && job.index < gs.queue.Len() {
-			heap.Remove(&gs.queue, job.index)
-		}
-		job.State = StateCancelled
-		job.EndTime = time.Now()
-		snapshot := job.Copy()
-		gs.mu.Unlock()
-		gs.notifyJobChange(snapshot)
-		return snapshot.Copy(), true
-	case StateRunning:
-		job.State = StateCancelled
-		job.EndTime = time.Now()
-		snapshot := job.Copy()
-		gs.mu.Unlock()
-		gs.notifyJobChange(snapshot)
-		return snapshot.Copy(), true
-	default:
-		gs.mu.Unlock()
+	if job.State != StateQueued && job.State != StateRunning {
 		return job.Copy(), false
 	}
+	if job.State == StateQueued && job.index >= 0 && job.index < gs.queue.Len() {
+		heap.Remove(&gs.queue, job.index)
+	}
+	job.State = StateCancelled
+	job.EndTime = time.Now()
+	gs.notifyJobChangeLocked(job)
+	return job.Copy(), true
 }
 
 // Requeue resets the job's runtime fields and enqueues it again.
 func (gs *GlobalScheduler) Requeue(jobID string, incrementRetry bool) (*Job, error) {
 	gs.mu.Lock()
+	defer gs.mu.Unlock()
 	job, ok := gs.jobs[jobID]
 	if !ok {
-		gs.mu.Unlock()
 		return nil, fmt.Errorf("job not found")
 	}
 	// A job already sitting in the heap must not be pushed onto it a second time. Two heap
@@ -366,11 +356,9 @@ func (gs *GlobalScheduler) Requeue(jobID string, incrementRetry bool) (*Job, err
 	// that index evicts an unrelated job, which is then silently lost while still marked
 	// QUEUED. Duplicate result reports made this reachable in practice.
 	if job.State == StateQueued {
-		gs.mu.Unlock()
 		return nil, fmt.Errorf("job %s is already queued", jobID)
 	}
 	if job.State == StateCancelled {
-		gs.mu.Unlock()
 		return nil, fmt.Errorf("job %s was cancelled", jobID)
 	}
 	if incrementRetry {
@@ -385,27 +373,23 @@ func (gs *GlobalScheduler) Requeue(jobID string, incrementRetry bool) (*Job, err
 	job.index = -1 // Reset heap index
 
 	heap.Push(&gs.queue, job)
-	snapshot := job.Copy()
-	gs.mu.Unlock()
-
-	gs.notifyJobChange(snapshot)
-	return snapshot.Copy(), nil
+	gs.notifyJobChangeLocked(job)
+	return job.Copy(), nil
 }
 
-// notifyJobChange runs the persistence hook. It must be called with a snapshot, never with
-// the live *Job from gs.jobs: the hook hands the value to another goroutine that marshals it
-// while the scheduler keeps mutating the original.
-func (gs *GlobalScheduler) notifyJobChange(job *Job) {
+// notifyJobChangeLocked reports a job's new state to the persistence hook. Callers hold mu and
+// call it before releasing it. The hook gets a copy, never the live *Job: it hands the value to
+// another goroutine that marshals it while the scheduler keeps changing the original.
+func (gs *GlobalScheduler) notifyJobChangeLocked(job *Job) {
 	if gs.OnJobChange != nil {
-		gs.OnJobChange(job)
+		gs.OnJobChange(job.Copy())
 	}
 }
 
-// notifyGroupChange runs the persistence hook. As with notifyJobChange, the argument must be
-// a snapshot rather than the live *JobGroup.
-func (gs *GlobalScheduler) notifyGroupChange(group *JobGroup) {
+// notifyGroupChangeLocked is notifyJobChangeLocked for a group.
+func (gs *GlobalScheduler) notifyGroupChangeLocked(group *JobGroup) {
 	if gs.OnGroupChange != nil {
-		gs.OnGroupChange(group)
+		gs.OnGroupChange(group.Copy())
 	}
 }
 
@@ -433,14 +417,13 @@ func (gs *GlobalScheduler) RestoreRunning(job *Job) {
 // reporting stale work cannot resurrect a job a user has since cancelled.
 func (gs *GlobalScheduler) AdoptRunning(jobID, workerNode string, attempt int64, startTime time.Time) bool {
 	gs.mu.Lock()
+	defer gs.mu.Unlock()
 
 	job, ok := gs.jobs[jobID]
 	if !ok {
-		gs.mu.Unlock()
 		return false
 	}
 	if job.State == StateCancelled || job.State == StateCompleted {
-		gs.mu.Unlock()
 		return false
 	}
 	// A job the worker claims must not still be sitting in the queue.
@@ -460,10 +443,7 @@ func (gs *GlobalScheduler) AdoptRunning(jobID, workerNode string, attempt int64,
 	} else if job.StartTime.IsZero() {
 		job.StartTime = time.Now()
 	}
-	snapshot := job.Copy()
-	gs.mu.Unlock()
-
-	gs.notifyJobChange(snapshot)
+	gs.notifyJobChangeLocked(job)
 	return true
 }
 
@@ -474,58 +454,48 @@ func (gs *GlobalScheduler) AdoptRunning(jobID, workerNode string, attempt int64,
 // must be carried through the dispatch and echoed back in the result.
 func (gs *GlobalScheduler) MarkRunning(jobID, workerNode string) (attempt int64, ok bool) {
 	gs.mu.Lock()
+	defer gs.mu.Unlock()
 	job, ok := gs.jobs[jobID]
 	// Dequeue pops a job without changing its state, so a cancel can land between the pop and
 	// this call. Overwriting CANCELLED with RUNNING loses the cancellation entirely: the user
 	// is told the job was cancelled, no cancel is ever published to a worker, and the job runs
 	// to completion anyway.
-	if ok && job.State == StateCancelled {
-		ok = false
+	if !ok || job.State == StateCancelled {
+		return 0, false
 	}
-	var snapshot *Job
-	if ok {
-		job.State = StateRunning
-		job.WorkerNode = workerNode
-		job.StartTime = time.Now()
-		job.Attempt++
-		attempt = job.Attempt
-		snapshot = job.Copy()
-	}
-	gs.mu.Unlock()
-	if ok {
-		gs.notifyJobChange(snapshot)
-	}
-	return attempt, ok
+	job.State = StateRunning
+	job.WorkerNode = workerNode
+	job.StartTime = time.Now()
+	job.Attempt++
+	gs.notifyJobChangeLocked(job)
+	return job.Attempt, true
 }
 
 // RequeueRunningJob transitions a RUNNING job back to QUEUED state and pushes it back onto the heap.
 func (gs *GlobalScheduler) RequeueRunningJob(jobID string) (*Job, bool) {
 	gs.mu.Lock()
+	defer gs.mu.Unlock()
 	job, ok := gs.jobs[jobID]
 	if !ok || job.State != StateRunning {
-		gs.mu.Unlock()
 		return nil, false
 	}
 	job.State = StateQueued
 	job.WorkerNode = ""
 	job.StartTime = time.Time{}
 	heap.Push(&gs.queue, job)
-	snapshot := job.Copy()
-	gs.mu.Unlock()
-	gs.notifyJobChange(snapshot)
-	return snapshot.Copy(), true
+	gs.notifyJobChangeLocked(job)
+	return job.Copy(), true
 }
 
 // MarkCompleted transitions a job to COMPLETED or FAILED state.
 func (gs *GlobalScheduler) MarkCompleted(jobID string, success bool, output, errMsg string) {
 	gs.mu.Lock()
+	defer gs.mu.Unlock()
 	job, ok := gs.jobs[jobID]
 	if !ok {
-		gs.mu.Unlock()
 		return
 	}
 	if job.State == StateCancelled {
-		gs.mu.Unlock()
 		return
 	}
 	if success {
@@ -536,9 +506,7 @@ func (gs *GlobalScheduler) MarkCompleted(jobID string, success bool, output, err
 	job.Output = output
 	job.Error = errMsg
 	job.EndTime = time.Now()
-	snapshot := job.Copy()
-	gs.mu.Unlock()
-	gs.notifyJobChange(snapshot)
+	gs.notifyJobChangeLocked(job)
 }
 
 // GetJob returns a job by ID.
@@ -629,10 +597,9 @@ func (gs *GlobalScheduler) PruneTerminal(maxAge time.Duration) int {
 // RegisterGroup registers a new job group for distributed training.
 func (gs *GlobalScheduler) RegisterGroup(g *JobGroup) {
 	gs.mu.Lock()
+	defer gs.mu.Unlock()
 	gs.groups[g.GroupID] = g
-	snapshot := g.Copy()
-	gs.mu.Unlock()
-	gs.notifyGroupChange(snapshot)
+	gs.notifyGroupChangeLocked(g)
 }
 
 // GetGroup returns a job group by ID.
@@ -662,15 +629,10 @@ func (gs *GlobalScheduler) PendingGroups() []*JobGroup {
 // SetGroupState updates a group's state.
 func (gs *GlobalScheduler) SetGroupState(groupID, state string) {
 	gs.mu.Lock()
-	g, ok := gs.groups[groupID]
-	var snapshot *JobGroup
-	if ok {
+	defer gs.mu.Unlock()
+	if g, ok := gs.groups[groupID]; ok {
 		g.State = state
-		snapshot = g.Copy()
-	}
-	gs.mu.Unlock()
-	if ok {
-		gs.notifyGroupChange(snapshot)
+		gs.notifyGroupChangeLocked(g)
 	}
 }
 

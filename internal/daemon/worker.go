@@ -252,35 +252,14 @@ func StartWorker(cfg *config.Config) (cancel func(), err error) {
 	}
 	masterClient := pb.NewSchedulerServiceClient(grpcConn)
 
-	var cancelMu sync.Mutex
-	cancelFuncs := make(map[string]context.CancelFunc)
-	// Attempt currently running for each job, so a re-delivered dispatch — a stream reconnect,
-	// or the master re-dispatching after a lost acknowledgement — does not start a second copy
-	// of a job this worker is already running.
-	runningAttempts := make(map[string]int64)
-	runningStarted := make(map[string]time.Time)
-
-	// snapshotRunning describes this worker's in-flight jobs for the master to reconcile against.
-	snapshotRunning := func() []*pb.RunningJob {
-		cancelMu.Lock()
-		defer cancelMu.Unlock()
-		out := make([]*pb.RunningJob, 0, len(runningAttempts))
-		for jobID, attempt := range runningAttempts {
-			entry := &pb.RunningJob{JobId: jobID, Attempt: attempt}
-			if started, ok := runningStarted[jobID]; ok {
-				entry.StartTime = started.Unix()
-			}
-			out = append(out, entry)
-		}
-		return out
-	}
+	runs := newJobRuns()
 
 	subCtx, cancelSub := context.WithCancel(context.Background())
 
 	// Dispatch arrives over the same authenticated gRPC connection as everything else.
 	// With several masters, follow whichever is currently the leader.
 	resolve := newLeaderResolver(cfg, masterClient, dialOpts)
-	msgCh := watchDispatchWithReconnect(subCtx, resolve, nodeName, snapshotRunning)
+	msgCh := watchDispatchWithReconnect(subCtx, resolve, nodeName, runs.snapshot)
 
 	slog.Info("worker joined cluster", "node", nodeName, "master", masterHost)
 
@@ -340,49 +319,27 @@ func StartWorker(cfg *config.Config) (cancel func(), err error) {
 
 			switch payload.Action {
 			case "cancel":
-				cancelMu.Lock()
-				if cf, ok := cancelFuncs[payload.JobId]; ok {
-					logging.Job(payload.JobId).Info("cancelling")
-					cf()
+				if runs.cancel(payload.JobId, payload.Attempt) {
+					logging.Job(payload.JobId).Info("cancelling", "attempt", payload.Attempt)
 				}
-				cancelMu.Unlock()
 
 			case "execute", "":
-				cancelMu.Lock()
-				if running, busy := runningAttempts[payload.JobId]; busy && running >= payload.Attempt {
-					cancelMu.Unlock()
+				runCtx, ok := runs.begin(context.Background(), payload.JobId, payload.Attempt)
+				if !ok {
 					logging.Job(payload.JobId).Info("already running, ignoring duplicate dispatch",
-						"running_attempt", running, "offered_attempt", payload.Attempt)
+						"offered_attempt", payload.Attempt)
 					continue
 				}
-				runningAttempts[payload.JobId] = payload.Attempt
-				runningStarted[payload.JobId] = time.Now()
-				cancelMu.Unlock()
 
 				go func(p *pb.DispatchMessage) {
+					defer runs.end(p.JobId, p.Attempt)
 					acknowledgeStart(subCtx, resolve, nodeName, p)
-					var ctx context.Context
-					var cf context.CancelFunc
+					ctx := runCtx
 					if p.WalltimeSeconds > 0 {
-						ctx, cf = context.WithTimeout(context.Background(), time.Duration(p.WalltimeSeconds)*time.Second)
-					} else {
-						ctx, cf = context.WithCancel(context.Background())
+						var cf context.CancelFunc
+						ctx, cf = context.WithTimeout(runCtx, time.Duration(p.WalltimeSeconds)*time.Second)
+						defer cf()
 					}
-
-					cancelMu.Lock()
-					cancelFuncs[p.JobId] = cf
-					cancelMu.Unlock()
-
-					defer func() {
-						cf()
-						cancelMu.Lock()
-						delete(cancelFuncs, p.JobId)
-						if runningAttempts[p.JobId] == p.Attempt {
-							delete(runningAttempts, p.JobId)
-							delete(runningStarted, p.JobId)
-						}
-						cancelMu.Unlock()
-					}()
 
 					if jobSlots != nil {
 						jobSlots <- struct{}{}
@@ -408,6 +365,10 @@ func StartWorker(cfg *config.Config) (cancel func(), err error) {
 
 					env := jobEnvironment(os.Environ(), cfg.PassEnv, p.EnvVars)
 
+					// By attempt, because an earlier one may still be ending, and takes its working
+					// directory and cgroup with it.
+					runName := fmt.Sprintf("%s-%d", p.JobId, p.Attempt)
+
 					// Isolate the job. Unlike the cgroup below, a failure here is fatal to the
 					// job: a cluster configured to sandbox its work must not quietly stop doing
 					// so and run the next job with the service account's whole filesystem in
@@ -420,7 +381,7 @@ func StartWorker(cfg *config.Config) (cancel func(), err error) {
 							Attempt: p.Attempt,
 						})
 					}
-					sb, sbErr := newSandbox(cfg, p.JobId, p.EnvVars)
+					sb, sbErr := newSandbox(cfg, runName, p.EnvVars)
 					if sbErr != nil {
 						failJob(fmt.Sprintf("job isolation could not be set up: %v", sbErr))
 						return
@@ -430,7 +391,7 @@ func StartWorker(cfg *config.Config) (cancel func(), err error) {
 					// Confine the job to what it reserved. Failure here is not fatal: many hosts
 					// cannot delegate a cgroup subtree, and a worker that cannot enforce limits
 					// must still be able to run work.
-					cg, cgErr := newJobCgroup(p.JobId, int(p.CpusRequired), int(p.MemoryRequiredMb), cfg.MaxPIDsPerJob)
+					cg, cgErr := newJobCgroup(runName, int(p.CpusRequired), int(p.MemoryRequiredMb), cfg.MaxPIDsPerJob)
 					if cgErr != nil {
 						logging.Job(p.JobId).Warn("running without resource limits", "error", cgErr)
 					} else {

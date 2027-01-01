@@ -96,6 +96,10 @@ type Job struct {
 	// from a previously targeted worker releases the allocation of whichever node is running
 	// the job now.
 	Attempt int64 `json:"attempt,omitempty"`
+
+	// AwaitingStart is set from the dispatch until the worker says it has started the job. If the
+	// master restarts in between, the dispatch may never have been sent.
+	AwaitingStart bool `json:"awaiting_start,omitempty"`
 }
 
 // JobGroup represents a distributed training job spanning multiple nodes.
@@ -451,12 +455,17 @@ func (gs *GlobalScheduler) AdoptRunning(jobID, workerNode string, attempt int64,
 	if job.State == StateCancelled || job.State == StateCompleted {
 		return false
 	}
+	// The job has been given to another worker since. Two of them must not run it.
+	if attempt < job.Attempt {
+		return false
+	}
 	// A job the worker claims must not still be sitting in the queue.
 	if job.State == StateQueued && job.index >= 0 && job.index < gs.queue.Len() {
 		heap.Remove(&gs.queue, job.index)
 	}
 
 	job.State = StateRunning
+	job.AwaitingStart = false
 	job.WorkerNode = workerNode
 	job.NotBefore = time.Time{}
 	job.Output = ""
@@ -491,6 +500,7 @@ func (gs *GlobalScheduler) MarkRunning(jobID, workerNode string) (attempt int64,
 		return 0, false
 	}
 	job.State = StateRunning
+	job.AwaitingStart = true
 	job.WorkerNode = workerNode
 	job.StartTime = time.Now()
 	job.Attempt++
@@ -501,6 +511,18 @@ func (gs *GlobalScheduler) MarkRunning(jobID, workerNode string) (attempt int64,
 	job.Error = ""
 	gs.notifyJobChangeLocked(job)
 	return job.Attempt, true
+}
+
+// ConfirmStart records that the worker has started the given attempt.
+func (gs *GlobalScheduler) ConfirmStart(jobID string, attempt int64) {
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	job, ok := gs.jobs[jobID]
+	if !ok || job.State != StateRunning || job.Attempt != attempt || !job.AwaitingStart {
+		return
+	}
+	job.AwaitingStart = false
+	gs.notifyJobChangeLocked(job)
 }
 
 // Retry puts a job whose current attempt failed back in the queue, to start no earlier than

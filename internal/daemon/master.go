@@ -1337,6 +1337,13 @@ func reapUnclaimedJobs(srv *schedulerServer, orphaned []string) {
 			continue
 		}
 
+		if job.AwaitingStart && srv.raftNode == nil {
+			srv.state.RequeueRunning(jobID)
+			srv.gpuTracker.Release(jobID)
+			srv.appendLog(jobID, "WARN", "The master restarted before a worker started this job; requeued")
+			continue
+		}
+
 		srv.state.Complete(jobID, false, "", "lost when the master restarted; no worker claimed it")
 		srv.gpuTracker.Release(jobID)
 		srv.appendLog(jobID, "ERROR", "No worker claimed this job after the master restarted")
@@ -1546,6 +1553,11 @@ func (s *schedulerServer) AcknowledgeStart(ctx context.Context, req *pb.Acknowle
 		delete(s.dispatchPending, req.JobId)
 	}
 	s.dispatchPendingMu.Unlock()
+
+	// The flag is not replicated, so with several masters it would be out of date on the others.
+	if s.raftNode == nil {
+		s.queue.ConfirmStart(req.JobId, req.Attempt)
+	}
 
 	if pending {
 		logging.Job(req.JobId).Debug("start acknowledged", "worker", req.WorkerNode, "attempt", req.Attempt)

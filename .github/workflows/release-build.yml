@@ -1,0 +1,358 @@
+# Builds, attests and signs a release. Called only by release.yml.
+#
+# It is a separate, reusable workflow for SLSA Build Level 3: provenance and signatures then name
+# this file, not whichever workflow started the run, and the jobs that compile the project hold no
+# signing identity. A downloader gets that guarantee only by requiring this file as the signer
+# (docs/VERIFYING.md).
+name: Build a release
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: Sign with the workflow's identity and push the image. False rehearses.
+        type: boolean
+        required: true
+    outputs:
+      digest:
+        description: Digest of the pushed image (empty in a rehearsal)
+        value: ${{ jobs.sign.outputs.digest }}
+
+permissions:
+  contents: read
+
+env:
+  # Keep equal to ci.yml, so that what is released is what was tested.
+  GO_VERSION: "1.27.5"
+  REGISTRY: ghcr.io
+  # Build tools, checked by the Go checksum database when installed.
+  NFPM_VERSION: v2.49.2
+  SYFT_VERSION: v1.58.0
+  CRANE_VERSION: v0.22.1
+
+# No job restores a Go or image cache: caches are shared with other runs of the repository, and a
+# poisoned one would end up inside a build whose provenance says otherwise.
+jobs:
+  # Never publish a build that has not passed the gate.
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the tag matches the VERSION file
+        if: github.ref_type == 'tag'
+        run: |
+          if [ "$GITHUB_REF_NAME" != "v$(cat VERSION)" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match VERSION ($(cat VERSION))"
+            exit 1
+          fi
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - run: make fmt-check
+      - run: go vet ./...
+
+      # As in ci.yml: here a sandbox that cannot be built is a failure, not a skipped test.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Test with race detector
+        env:
+          TASCH_REQUIRE_SANDBOX: "1"
+        run: go test ./... -race
+
+  # Built as files, pushed by a later job, so that no job that builds can write to the registry.
+  image:
+    name: Build the image
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve the version
+        id: ver
+        run: |
+          echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+
+      # The two architectures a scheduler is actually deployed on, from the unmodified Dockerfile.
+      - name: Build amd64 and arm64
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,dest=${{ runner.temp }}/image.oci.tar
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.ver.outputs.date }}
+
+      # A loadable file for a host that cannot reach ghcr.io (`docker load -i`). amd64 only:
+      # Docker's tar format carries one platform.
+      - name: Save the image as a release asset
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          tags: ${{ env.REGISTRY }}/${{ github.repository }}:${{ steps.ver.outputs.version }}
+          outputs: type=docker,dest=${{ runner.temp }}/tasch-v${{ steps.ver.outputs.version }}-docker-linux-amd64.tar
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.ver.outputs.date }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Describe the image's contents
+        working-directory: ${{ runner.temp }}
+        run: |
+          go install "github.com/anchore/syft/cmd/syft@${SYFT_VERSION}"
+          mkdir image
+          tar -xf image.oci.tar -C image
+          for arch in amd64 arm64; do
+            "$(go env GOPATH)/bin/syft" scan oci-dir:image --platform "linux/$arch" \
+              -o "spdx-json=sbom-image-linux-$arch.spdx.json"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: |
+            ${{ runner.temp }}/image.oci.tar
+            ${{ runner.temp }}/*-docker-linux-amd64.tar
+            ${{ runner.temp }}/sbom-image-*.spdx.json
+          retention-days: 7
+          if-no-files-found: error
+
+  files:
+    name: Build the release files
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # so the Makefile can stamp the commit
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Cross-compile
+        run: ./build.sh
+
+      - name: Package .deb and .rpm
+        run: |
+          go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@${NFPM_VERSION}"
+          make package
+
+      # From the binaries, so it lists what was linked into them.
+      - name: Describe the binaries' contents
+        run: |
+          go install "github.com/anchore/syft/cmd/syft@${SYFT_VERSION}"
+          "$(go env GOPATH)/bin/syft" scan dir:dist/bin -o spdx-json=dist/sbom.spdx.json
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+
+      # Everything a downloader gets is in SHA256SUMS, the SBOMs included.
+      - name: Checksums
+        run: |
+          packaging/release/assemble.sh dist/release \
+            dist/bin/tasch-* dist/*.deb dist/*.rpm dist/sbom.spdx.json \
+            "$RUNNER_TEMP"/image/*-docker-linux-amd64.tar "$RUNNER_TEMP"/image/sbom-image-*.spdx.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files
+          path: dist/release/
+          retention-days: 7
+          if-no-files-found: error
+
+  # The same script as "sign", against a registry on the runner and with a throwaway key.
+  rehearse:
+    name: Rehearse signing
+    needs: files
+    if: ${{ !inputs.publish }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: files
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+
+      - name: Push, sign and verify locally
+        env:
+          REHEARSAL: "1"
+        run: |
+          go install "github.com/google/go-containerregistry/cmd/crane@${CRANE_VERSION}"
+          PATH="$(go env GOPATH)/bin:$PATH"
+          crane registry serve --address localhost:5000 &
+          registry=$!
+          trap 'kill "$registry"' EXIT
+          curl --silent --retry 20 --retry-connrefused --retry-delay 1 http://localhost:5000/v2/ >/dev/null
+          mkdir "$RUNNER_TEMP/layout"
+          tar -xf "$RUNNER_TEMP/image/image.oci.tar" -C "$RUNNER_TEMP/layout"
+          packaging/release/sign.sh release "$RUNNER_TEMP/layout" localhost:5000/tasch
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rehearsal
+          path: release/
+          retention-days: 7
+
+  # The only job with a signing identity. It runs no code of the project's but sign.sh.
+  sign:
+    name: Sign and attest
+    needs: files
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    permissions:
+      contents: read
+      id-token: write # keyless signing
+      attestations: write
+      packages: write # the image, by digest only, and its signatures
+    env:
+      SIGNER: ${{ github.repository }}/.github/workflows/release-build.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: files
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push by digest, sign and verify
+        id: push
+        env:
+          EXPECT_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release-build.yml@${{ github.ref }}
+        run: |
+          go install "github.com/google/go-containerregistry/cmd/crane@${CRANE_VERSION}"
+          PATH="$(go env GOPATH)/bin:$PATH"
+          mkdir "$RUNNER_TEMP/layout"
+          tar -xf "$RUNNER_TEMP/image/image.oci.tar" -C "$RUNNER_TEMP/layout"
+          packaging/release/sign.sh release "$RUNNER_TEMP/layout" "$REGISTRY/$GITHUB_REPOSITORY"
+
+      - name: Attest the files' provenance
+        id: files
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS
+
+      - name: Attest the binaries' SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release/tasch-linux-*
+            release/tasch-darwin-*
+            release/tasch-windows-*
+            release/*.deb
+            release/*.rpm
+          sbom-path: release/sbom.spdx.json
+
+      - name: Attest the image's provenance
+        id: image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest the amd64 image's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest_amd64 }}
+          sbom-path: release/sbom-image-linux-amd64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest the arm64 image's SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest_arm64 }}
+          sbom-path: release/sbom-image-linux-arm64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+      # The check a downloader is told to run, before anything gets a name.
+      - name: Verify the attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          for f in release/tasch* release/sbom*; do
+            case $f in *.sigstore.json) continue ;; esac
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY" --signer-workflow "$SIGNER" \
+              --source-ref "$GITHUB_REF"
+          done
+          gh attestation verify "oci://$REGISTRY/$GITHUB_REPOSITORY@$DIGEST" \
+            --repo "$GITHUB_REPOSITORY" --signer-workflow "$SIGNER" --source-ref "$GITHUB_REF"
+
+      # For verifying without asking GitHub's API. Bundles prove themselves, so they are not in
+      # SHA256SUMS (which the first of them attests).
+      - name: Keep the provenance with the files
+        env:
+          FILES_BUNDLE: ${{ steps.files.outputs.bundle-path }}
+          IMAGE_BUNDLE: ${{ steps.image.outputs.bundle-path }}
+        run: |
+          cp "$FILES_BUNDLE" release/provenance.sigstore.json
+          cp "$IMAGE_BUNDLE" release/provenance-image.sigstore.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed
+          path: release/
+          retention-days: 7
+          if-no-files-found: error

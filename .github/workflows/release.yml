@@ -1,3 +1,9 @@
+# Publishes a release for a pushed v* tag. Started by hand, on any branch, it rehearses instead:
+# everything is built, checksummed, signed with a throwaway key and verified, and nothing is
+# released, pushed, tagged or written to a public log.
+#
+# The order is what keeps a failure harmless: build and verify, sign and verify, then a draft
+# release, then the image's tags, and only then is the release made public.
 name: Release
 
 on:
@@ -5,151 +11,47 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: write
-  packages: write   # push the container image to ghcr.io
-  id-token: write   # required for keyless cosign signing
+permissions: {}
 
-env:
-  # Keep equal to ci.yml, so that what is released is what was tested.
-  GO_VERSION: "1.27.5"
-  REGISTRY: ghcr.io
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
+  build:
+    uses: ./.github/workflows/release-build.yml
+    # The most any job of the called workflow may ask for; each one narrows it.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      packages: write
+    with:
+      publish: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+
+  publish:
+    name: Publish
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release
+      packages: write # the image's tags
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          fetch-depth: 0   # so the Makefile can stamp the commit
+          name: signed
+          path: release
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-
-      # Never publish a build that has not passed the gate.
-      - name: Verify
-        run: |
-          make fmt-check
-          go vet ./...
-          go test ./... -race
-
-      # Exposed as outputs so the Docker build args get them without re-reading VERSION or
-      # depending on the webhook payload (head_commit is absent for some tag pushes).
-      - name: Resolve the version
-        id: ver
-        run: |
-          echo "version=$(cat VERSION)" >> "$GITHUB_OUTPUT"
-          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-
-      - name: Check the tag matches the VERSION file
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          tag="${GITHUB_REF#refs/tags/v}"
-          file="$(cat VERSION)"
-          if [ "$tag" != "$file" ]; then
-            echo "::error::tag v$tag does not match VERSION ($file)"
-            exit 1
-          fi
-
-      - name: Cross-compile
-        run: ./build.sh
-
-      - name: Package .deb and .rpm
-        run: |
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
-          make package
-
-      # --- Container image -------------------------------------------------
-      # Published to ghcr.io for the two architectures a scheduler is actually deployed on.
-      # Built from the Dockerfile unmodified, so what ships is what `docker build .` produces.
-      #
-      # Everything here is skipped on workflow_dispatch, which has no semver ref: metadata-action
-      # derives its tags from the ref, so a manual run would tag an unreleased tree `latest` and
-      # overwrite a real release. The image a dispatch run wants is the CI job's.
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        if: startsWith(github.ref, 'refs/tags/v')
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: startsWith(github.ref, 'refs/tags/v')
-
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: startsWith(github.ref, 'refs/tags/v')
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Tags: 0.10.0, 0.10, and latest. "latest" is suppressed for pre-releases (v0.11.0-rc1).
-      - name: Docker metadata
-        if: startsWith(github.ref, 'refs/tags/v')
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.REGISTRY }}/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        if: startsWith(github.ref, 'refs/tags/v')
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            VERSION=${{ steps.ver.outputs.version }}
-            COMMIT=${{ github.sha }}
-            BUILD_DATE=${{ steps.ver.outputs.date }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # A loadable image file as a release asset, for a host that cannot reach ghcr.io or that
-      # wants to verify this exact release offline: `docker load -i` the tar.
-      #
-      # Single-arch on purpose — Docker's own tar format carries one platform, and amd64 is the one
-      # such a host needs; the multi-arch image is the registry's job. Built *before* the checksum
-      # step below so the tar is covered by SHA256SUMS and by the cosign signature over it.
-      - name: Save the image as a release asset
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          push: false
-          platforms: linux/amd64
-          tags: ${{ env.REGISTRY }}/${{ github.repository }}:${{ steps.ver.outputs.version }}
-          outputs: type=docker,dest=dist/tasch-${{ github.ref_name }}-docker-linux-amd64.tar
-          build-args: |
-            VERSION=${{ steps.ver.outputs.version }}
-            COMMIT=${{ github.sha }}
-            BUILD_DATE=${{ steps.ver.outputs.date }}
-          cache-from: type=gha
-
-      - name: Checksums
-        run: |
-          cd dist
-          find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
-          cat SHA256SUMS
-
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-
-      # Keyless signing: the signature is bound to this workflow's identity, so a downloader can
-      # verify the artifacts were produced by this repository's release job and not substituted.
-      - name: Sign the checksum file
-        run: cosign sign-blob --yes --output-signature dist/SHA256SUMS.sig --output-certificate dist/SHA256SUMS.pem dist/SHA256SUMS
-
-      - name: Generate SBOM
-        run: |
-          go install github.com/anchore/syft/cmd/syft@v1.58.0
-          syft . -o spdx-json=dist/sbom.spdx.json
+      - name: Check the files survived the trip
+        run: cd release && sha256sum --check --strict --quiet SHA256SUMS
 
       # The release's description is this version's CHANGELOG section, so the notes and the
       # changelog cannot drift apart.
       - name: Release notes body
-        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           awk -v tag="$GITHUB_REF_NAME" '
             $0 ~ "^## \\[" tag "\\]" { p = 1; next }
@@ -162,18 +64,43 @@ jobs:
           fi
           head -5 release-body.md
 
+      # A draft first: assets cannot be added to an immutable release after it is public.
       - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
-        if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: Tasch ${{ github.ref_name }}
           body_path: release-body.md
-          files: |
-            dist/bin/*
-            dist/*.deb
-            dist/*.rpm
-            dist/*.tar
-            dist/SHA256SUMS
-            dist/SHA256SUMS.sig
-            dist/SHA256SUMS.pem
-            dist/sbom.spdx.json
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: release/*
           generate_release_notes: true
+
+      # Tags: 0.11.3, 0.11, and latest. A pre-release (v0.11.0-rc1) gets only its own.
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag the signed image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          mapfile -t tags <<<"$TAGS"
+          packaging/release/tag-image.sh "ghcr.io/$GITHUB_REPOSITORY@$DIGEST" "${tags[@]}"
+
+      - name: Make the release public
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

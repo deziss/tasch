@@ -44,6 +44,8 @@ make build
 # ~/.tasch/tasch.db and ~/.tasch/tasch.pid from the developer's real home directory on every run,
 # wiping a live cluster's state.
 export HOME="$TEST_DIR/home"
+# Test 15 checks that this does not reach a job.
+export TASCH_E2E_CANARY=leaked
 mkdir -p "$HOME/.tasch"
 
 # Write test configs
@@ -145,7 +147,7 @@ fi
 
 echo ""
 echo "=== Test 6: Submit + Cancel ==="
-JOB_ID=$($CLI jobs submit "ad.cpu_cores >= 9999" "echo 'never'" --user=test | grep "ID:" | awk '{print $2}')
+JOB_ID=$($CLI jobs submit "ad.cpu_cores >= 1" "echo 'never'" --cpus=9999 --user=test | grep "ID:" | awk '{print $2}')
 echo "Submitted job ID: $JOB_ID (waiting in queue)"
 sleep 1
 echo "Cancelling job $JOB_ID..."
@@ -216,19 +218,28 @@ echo "Submitted job ID: $JOB_ID"
 wait_for_job "$JOB_ID" "COMPLETED" 10
 
 echo ""
-echo "=== Test 13: Exceed resource constraints (should remain QUEUED) ==="
-JOB_ID=$($CLI jobs submit "ad.total_memory_mb >= 999999" "echo 'This should not run'" --user=greedy | grep "ID:" | awk '{print $2}')
-echo "Submitted job ID: $JOB_ID"
-sleep 2
-STATE=$($CLI jobs 2>/dev/null | grep "$JOB_ID" | awk '{print $2}')
-if [ "$STATE" != "QUEUED" ]; then
-    echo "ERROR: Greedy job was dispatched unexpectedly! Current state: $STATE"
-    exit 1
+echo "=== Test 13: Requirement no node can meet (should be refused) ==="
+if REFUSED=$($CLI jobs submit "ad.total_memory_mb >= 999999999" "echo 'This should not run'" --user=greedy 2>&1); then
+    fail "a requirement no node can meet was accepted"
 fi
-echo "Greedy job correctly remains in state: $STATE"
-echo "Cancelling greedy job..."
-$CLI jobs cancel "$JOB_ID"
-wait_for_job "$JOB_ID" "CANCELLED" 5
+assert_contains "$REFUSED" "can never match" "refusal says why"
+
+echo ""
+echo "=== Test 14: Invalid resources (should be refused) ==="
+if REFUSED=$($CLI jobs submit "ad.cpu_cores >= 1" "true" --gpus=-1 2>&1); then
+    fail "a negative GPU count was accepted"
+fi
+assert_contains "$REFUSED" "cannot be negative" "refusal says why"
+
+echo ""
+echo "=== Test 15: Jobs do not see the daemon's variables ==="
+JOB_ID=$($CLI jobs submit "ad.cpu_cores >= 1" "env" | grep "ID:" | awk '{print $2}')
+wait_for_job "$JOB_ID" "COMPLETED" 10
+if $CLI jobs status "$JOB_ID" | grep -q "TASCH_E2E_CANARY"; then
+    fail "a job inherited a TASCH_ variable from the worker"
+else
+    echo "  ok: the worker's TASCH_ variables are not passed on"
+fi
 
 echo ""
 if [ "$FAILURES" -eq 0 ]; then

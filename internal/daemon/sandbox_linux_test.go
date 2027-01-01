@@ -74,12 +74,12 @@ func TestSandboxMountProbe(t *testing.T) {
 func requireNamespaces(t *testing.T) {
 	t.Helper()
 	if err := sandboxSupportErr(); err != nil {
-		t.Skipf("namespaces unavailable here: %v", err)
+		skipSandbox(t, "namespaces unavailable here: %v", err)
 	}
 	probe := exec.Command("/bin/true")
 	probe.SysProcAttr = sandboxProbeProcAttr()
 	if err := probe.Run(); err != nil {
-		t.Skipf("cannot create namespaces here: %v", err)
+		skipSandbox(t, "cannot create namespaces here: %v", err)
 	}
 
 	self, err := os.Executable()
@@ -94,7 +94,7 @@ func requireNamespaces(t *testing.T) {
 	var stderr bytes.Buffer
 	mountProbe.Stderr = &stderr
 	if err := mountProbe.Run(); err != nil {
-		t.Skipf("cannot build a sandbox here (namespaces exist but mounts are refused): %v (%s)",
+		skipSandbox(t, "cannot build a sandbox here (namespaces exist but mounts are refused): %v (%s)",
 			err, strings.TrimSpace(stderr.String()))
 	}
 }
@@ -569,4 +569,14 @@ func dirOutsideTmp(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return dir
+}
+
+// skipSandbox skips a test where no sandbox can be built, unless TASCH_REQUIRE_SANDBOX is set. CI
+// sets it, because a skip there goes unnoticed.
+func skipSandbox(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("TASCH_REQUIRE_SANDBOX") != "" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
 }

@@ -4,8 +4,8 @@
 # and no build cache — only the stripped binary Makefile's own `build` target produces, so a
 # container build and `make build` yield the same artifact.
 
-# The go directive in go.mod requires 1.26; an older tag cannot compile this module.
-FROM golang:1.26-alpine AS builder
+# The same Go release CI tests with. Base images are pinned by digest; Dependabot updates them.
+FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 WORKDIR /src
 
 # Dependencies before source so `go mod download` is cached across builds that only touch code.
@@ -30,7 +30,7 @@ RUN CGO_ENABLED=0 go build -trimpath \
     -X github.com/deziss/tasch/internal/version.BuildDate=${BUILD_DATE}" \
     -o /out/tasch ./cmd/tasch
 
-FROM alpine:3.20
+FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
 RUN apk add --no-cache ca-certificates && \
     addgroup -S tasch && adduser -S tasch -G tasch && \
     mkdir -p /etc/tasch /var/lib/tasch && chown -R tasch:tasch /var/lib/tasch

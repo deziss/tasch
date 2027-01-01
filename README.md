@@ -26,6 +26,8 @@
 
 ## Install
 
+[Check the download](docs/VERIFYING.md) before installing it: releases are signed and carry provenance.
+
 ### From Source
 ```bash
 git clone https://github.com/deziss/tasch.git
@@ -45,10 +47,10 @@ chmod +x build.sh && ./build.sh
 ### From Package (.deb / .rpm)
 Download the latest release from GitHub and install via your package manager:
 ```bash
-# Debian/Ubuntu
+# Debian/Ubuntu (or _arm64.deb)
 sudo dpkg -i tasch_0.11.2_amd64.deb
 
-# RHEL/CentOS/Fedora
+# RHEL/CentOS/Fedora (or .aarch64.rpm)
 sudo rpm -i tasch-0.11.2-1.x86_64.rpm
 ```
 After installation, the binary is at `/usr/bin/tasch`, and the configuration is at `/etc/tasch/config.yaml`.
@@ -63,7 +65,7 @@ docker run -p 50051:50051 -p 9090:9090 -p 8080:8080 -v tasch-data:/var/lib/tasch
 docker build -t tasch .
 docker run -p 50051:50051 -p 9090:9090 -p 8080:8080 -v tasch-data:/var/lib/tasch tasch
 ```
-Tags: `latest`, `vX.Y.Z`, `X.Y`. The image runs role `both`.
+Tags: `latest`, `X.Y.Z`, `X.Y`. The image runs role `both`.
 Ships `configs/config.docker.yaml` at `/etc/tasch/config.yaml` — role `both`, HTTP API enabled
 on all interfaces inside the container. Mount your own config over it for anything past a
 single-node trial. To run Tasch and [Aerie](../aerie) together, see `aerie/docker-compose.yml`.
@@ -363,6 +365,7 @@ tasch/
 | [User Guide](docs/USER_GUIDE.md) | All commands, CEL syntax, training workflows |
 | [API Reference](docs/API.md) | gRPC RPCs and Protobuf messages |
 | [Aerie](../aerie) | Web console — submit, cancel, follow logs, cordon nodes, reservations |
+| [Verifying a release](docs/VERIFYING.md) | Checksums, signatures, provenance and SBOMs |
 | [Security](SECURITY.md) | Threat model, what is and is not protected, safe deployment |
 | [Architecture](docs/ARCHITECTURE.md) | System design, persistence, circuit breaker, GPU tracking |
 | [Development](docs/DEVELOPMENT.md) | Building, testing, cross-compilation, code patterns |

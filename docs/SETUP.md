@@ -14,6 +14,8 @@
 
 ## Install
 
+[Check the download](VERIFYING.md) before installing it: releases are signed and carry provenance.
+
 ### From Source (any platform)
 ```bash
 git clone https://github.com/deziss/tasch.git
@@ -32,10 +34,10 @@ On Windows, `.\build.ps1` produces the same artifacts with the same flags (`-Ski
 
 ### From Package (.deb / .rpm)
 ```bash
-# Debian/Ubuntu
+# Debian/Ubuntu (or _arm64.deb)
 sudo dpkg -i tasch_0.11.2_amd64.deb
 
-# RHEL/CentOS/Fedora
+# RHEL/CentOS/Fedora (or .aarch64.rpm)
 sudo rpm -i tasch-0.11.2-1.x86_64.rpm
 ```
 Binary at `/usr/bin/tasch`, config at `/etc/tasch/config.yaml`.
@@ -45,7 +47,7 @@ Binary at `/usr/bin/tasch`, config at `/etc/tasch/config.yaml`.
 docker run -d --name tasch -p 50051:50051 -p 9090:9090 -p 8080:8080 \
   -v tasch-data:/var/lib/tasch ghcr.io/deziss/tasch:latest
 ```
-Published for `linux/amd64` and `linux/arm64`, tagged `latest`, `vX.Y.Z` and `X.Y`. The image
+Published for `linux/amd64` and `linux/arm64`, tagged `latest`, `X.Y.Z` and `X.Y`. The image
 runs role `both` with `configs/config.docker.yaml`; mount your own `/etc/tasch/config.yaml` for
 anything beyond a single-node trial. Per-job `--cpus`/`--memory` enforcement needs the systemd
 unit (or `--privileged` + cgroup delegation) — a plain container has no cgroup delegation to hand

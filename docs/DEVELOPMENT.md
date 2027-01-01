@@ -9,7 +9,7 @@ make test          # unit tests
 make test-windows  # compile-check the Windows tree (incl. its tests) from Linux/macOS
 make deb           # → build .deb package
 make rpm           # → build .rpm package
-make package       # → build both
+make package       # → build both, for amd64 and arm64 (needs nfpm)
 make clean         # remove binary and dist/
 make proto         # regenerate gRPC stubs
 make run-test      # build + integration test (13 scenarios)
@@ -58,6 +58,16 @@ the compile half of that.
 Tests that genuinely need Windows (Job Objects, the SCM, DPAPI) can only *run* on Windows. On Linux
 they are excluded by build tag, not skipped, so `make test-windows` says plainly that it only checked
 they compile.
+
+## Releasing
+
+Rehearse first: **Actions → Release → Run workflow** on the branch to be released (or
+`gh workflow run release.yml --ref <branch>`). It builds, packages, signs with a throwaway key
+against a registry on the runner, and verifies; it creates no release, tag or public signature,
+and pushes nothing. The result is the run's `rehearsal` artifact.
+
+To release, set `VERSION`, add its CHANGELOG section, and push the tag `v<VERSION>`.
+[VERIFYING.md](VERIFYING.md) is how the result is checked.
 
 ## Project Structure
 

@@ -582,21 +582,6 @@ func principalUser(ctx context.Context, requested string) string {
 	return requested
 }
 
-// authorizeJob resolves a job and confirms the caller may act on it.
-//
-// A caller that is not the owner gets the same "not found" it would get for a job ID that does
-// not exist, so the API cannot be used to enumerate other principals' job IDs.
-func (s *schedulerServer) authorizeJob(ctx context.Context, jobID string) (*scheduler.Job, error) {
-	job, ok := s.queue.GetJob(jobID)
-	if !ok {
-		return nil, auth.ErrJobForbidden(jobID)
-	}
-	if !auth.CanAccessJob(auth.FromContext(ctx), job.User) {
-		return nil, auth.ErrJobForbidden(jobID)
-	}
-	return job, nil
-}
-
 // resourceRequest determines what a job reserves.
 //
 // Explicit values win. When a client sends none, the reservation falls back to scraping the
@@ -937,7 +922,7 @@ func (s *schedulerServer) submitDistributedJob(ctx context.Context, req *pb.Subm
 	}); err != nil {
 		// Without the group nothing co-schedules the ranks, so take them back out.
 		for _, id := range jobIDs {
-			s.state.Cancel(id)
+			s.cancelOrLog(id)
 		}
 		return nil, leaderRedirect(s, err)
 	}
@@ -951,10 +936,17 @@ func (s *schedulerServer) submitDistributedJob(ctx context.Context, req *pb.Subm
 }
 
 func (s *schedulerServer) CancelJob(ctx context.Context, req *pb.CancelJobRequest) (*pb.CancelJobResponse, error) {
-	if _, err := s.authorizeJob(ctx, req.JobId); err != nil {
+	if err := s.requireLeader(); err != nil {
 		return nil, err
 	}
-	job, ok := s.state.Cancel(req.JobId)
+	known, _ := s.queue.GetJob(req.JobId)
+	if err := s.mayCancel(auth.FromContext(ctx), req.JobId, known); err != nil {
+		return nil, err
+	}
+	job, ok, err := s.state.Cancel(req.JobId)
+	if err != nil {
+		return nil, leaderRedirect(s, err)
+	}
 	if ok {
 		s.stopAttempt(job)
 		s.appendLog(req.JobId, "INFO", "Job cancelled by user")
@@ -976,7 +968,7 @@ func (s *schedulerServer) GetJobStatus(ctx context.Context, req *pb.GetJobStatus
 	caller := auth.FromContext(ctx)
 
 	job, ok := s.queue.GetJob(req.JobId)
-	if ok && !auth.CanAccessJob(caller, job.User) {
+	if ok && !s.canView(caller, job.User, job.Account) {
 		return nil, auth.ErrJobForbidden(req.JobId)
 	}
 	// A state that a crash could still undo must not be shown as fact.
@@ -989,7 +981,7 @@ func (s *schedulerServer) GetJobStatus(ctx context.Context, req *pb.GetJobStatus
 		if s.store != nil {
 			// Fallback to active/completed jobs in store (e.g. after restart)
 			if j, err := s.store.GetJob(req.JobId); err == nil {
-				if !auth.CanAccessJob(caller, j.User) {
+				if !s.canView(caller, j.User, j.Account) {
 					return nil, auth.ErrJobForbidden(req.JobId)
 				}
 				resp := &pb.GetJobStatusResponse{
@@ -1007,7 +999,7 @@ func (s *schedulerServer) GetJobStatus(ctx context.Context, req *pb.GetJobStatus
 			}
 			// Fallback to dead letters
 			if j, err := s.store.GetDeadLetter(req.JobId); err == nil {
-				if !auth.CanAccessJob(caller, j.User) {
+				if !s.canView(caller, j.User, j.Account) {
 					return nil, auth.ErrJobForbidden(req.JobId)
 				}
 				resp := &pb.GetJobStatusResponse{
@@ -1094,7 +1086,7 @@ func (s *schedulerServer) ListJobs(ctx context.Context, req *pb.ListJobsRequest)
 			}
 			visible := deadLetters[:0]
 			for _, j := range deadLetters {
-				if auth.CanAccessJob(caller, j.User) {
+				if s.canView(caller, j.User, j.Account) {
 					visible = append(visible, j)
 				}
 			}
@@ -1123,7 +1115,7 @@ func (s *schedulerServer) ListJobs(ctx context.Context, req *pb.ListJobsRequest)
 
 	visible := jobs[:0]
 	for _, j := range jobs {
-		if !auth.CanAccessJob(caller, j.User) {
+		if !s.canView(caller, j.User, j.Account) {
 			continue
 		}
 		// The user filter narrows what the caller may already see; it never widens it, so an
@@ -1157,8 +1149,8 @@ func (s *schedulerServer) ListJobs(ctx context.Context, req *pb.ListJobsRequest)
 
 func (s *schedulerServer) StreamLogs(req *pb.LogStreamRequest, stream pb.SchedulerService_StreamLogsServer) error {
 	// Logs carry job output, which routinely contains tokens and presigned URLs, so they follow
-	// the same ownership rule as the job itself.
-	if _, err := s.authorizeJob(stream.Context(), req.JobId); err != nil {
+	// the same rule as the job itself.
+	if _, err := s.viewableJob(stream.Context(), req.JobId); err != nil {
 		return err
 	}
 
@@ -1446,7 +1438,11 @@ func (s *schedulerServer) CordonNode(ctx context.Context, req *pb.CordonNodeRequ
 	var cancelled int32
 	if req.Drain {
 		for _, job := range s.queue.RunningJobsOnNode(req.NodeName) {
-			if job, ok := s.state.Cancel(job.ID); ok {
+			job, ok, err := s.state.Cancel(job.ID)
+			if err != nil {
+				return nil, leaderRedirect(s, err)
+			}
+			if ok {
 				cancelled++
 				s.stopAttempt(job)
 				s.appendLog(job.ID, "WARN", fmt.Sprintf("Cancelled: node %s drained (%s)", req.NodeName, reason))
@@ -1764,7 +1760,7 @@ func (s *schedulerServer) handleGroupCompletion(groupID, completedJobID string, 
 			if jid == completedJobID {
 				continue
 			}
-			job, jOk := s.state.Cancel(jid)
+			job, jOk := s.cancelOrLog(jid)
 			if jOk && job != nil {
 				s.stopAttempt(job)
 			}
@@ -1958,7 +1954,7 @@ func dispatchGangGroups(srv *schedulerServer) {
 			slog.Warn("gang group timed out, failing all ranks",
 				"group_id", group.GroupID, "num_nodes", group.NumNodes, "timeout", gangTimeout)
 			for _, jid := range group.JobIDs {
-				srv.state.Cancel(jid)
+				srv.cancelOrLog(jid)
 				srv.appendLog(jid, "ERROR", fmt.Sprintf("Gang group timed out waiting for %d free nodes within its account's quota", group.NumNodes))
 			}
 			if err := srv.state.SetGroupState(group.GroupID, "FAILED"); err != nil {
@@ -2239,7 +2235,7 @@ func tryDispatchGroup(srv *schedulerServer, group *scheduler.JobGroup) {
 			next = "FAILED"
 			slog.Warn("gang lost a rank before it started, cancelling the others", "group_id", group.GroupID)
 			for _, id := range group.JobIDs {
-				if job, ok := srv.state.Cancel(id); ok {
+				if job, ok := srv.cancelOrLog(id); ok {
 					srv.stopAttempt(job)
 					srv.appendLog(id, "ERROR", "Another rank of this distributed job ended before it started")
 				}
@@ -2387,9 +2383,9 @@ func walltimeEnforcer(ctx context.Context, srv *schedulerServer) {
 					continue
 				}
 				if time.Now().After(job.StartTime.Add(time.Duration(job.WalltimeSeconds) * time.Second)) {
-					stopped, ok := srv.state.Cancel(job.ID)
+					stopped, ok := srv.cancelOrLog(job.ID)
 					if !ok {
-						continue // it has just ended, or this master is not the leader
+						continue // it has just ended, or could not be cancelled
 					}
 					logging.Job(job.ID).Warn("walltime exceeded, killing", "walltime_seconds", job.WalltimeSeconds)
 					walltimeKillsTotal.Inc()

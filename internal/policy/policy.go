@@ -28,6 +28,7 @@ type Policy struct {
 	partitionByName  map[string]*config.PartitionConfig
 	defaultPartition string
 
+	accountList []config.AccountConfig
 	accounts    map[string]*config.AccountConfig
 	accountsFor map[string][]string // user -> accounts, in configuration order
 	eval        *matchmaker.Evaluator
@@ -61,6 +62,7 @@ func New(cfg *config.Config, eval *matchmaker.Evaluator) (*Policy, error) {
 		}
 	}
 
+	p.accountList = append(p.accountList, cfg.Accounts...)
 	for i := range cfg.Accounts {
 		acct := cfg.Accounts[i]
 		p.accounts[acct.Name] = &acct

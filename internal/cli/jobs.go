@@ -248,22 +248,7 @@ rank: a job that placed rank 0 on Linux and rank 1 on Windows would never connec
 		"Shorthand for --os and --arch: windows/amd64, linux/arm64")
 
 	// --- cancel ---
-	cancelCmd := &cobra.Command{
-		Use:   "cancel [job_id]",
-		Short: "Cancel a queued or running job",
-		Args:  cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
-			cfg := cfgLoader()
-			client, conn := GetClient(cfg)
-			defer func() { _ = conn.Close() }()
-
-			resp, err := client.CancelJob(context.Background(), &pb.CancelJobRequest{JobId: args[0]})
-			if err != nil {
-				log.Fatalf("Cancel failed: %v", err)
-			}
-			fmt.Printf("Job %s: %s — %s\n", resp.JobId, resp.Status, resp.Message)
-		},
-	}
+	cancelCmd := cancelJobsCmd(cfgLoader)
 
 	// --- status (job detail) ---
 	statusCmd := &cobra.Command{

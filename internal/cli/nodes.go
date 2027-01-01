@@ -19,6 +19,7 @@ func NodesCmd(cfgLoader func() *config.Config) *cobra.Command {
 	cmd.AddCommand(cordonCmd(cfgLoader, true))
 	cmd.AddCommand(cordonCmd(cfgLoader, false))
 	cmd.AddCommand(drainCmd(cfgLoader))
+	cmd.AddCommand(forgetCmd(cfgLoader))
 	return cmd
 }
 
@@ -361,6 +362,28 @@ func drainCmd(cfgLoader func() *config.Config) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&reason, "reason", "", "Why the node is being drained")
 	return cmd
+}
+
+// forgetCmd builds `tasch nodes forget`.
+func forgetCmd(cfgLoader func() *config.Config) *cobra.Command {
+	return &cobra.Command{
+		Use:   "forget <node>",
+		Short: "Remove a node that is down from the list of nodes",
+		Long: "Remove a node that is down from the list of nodes, along with its cordon.\n\n" +
+			"Use after retiring a machine. A node that is still up is refused, and one that\n" +
+			"comes back is listed again.",
+		Args: cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			cfg := cfgLoader()
+			client, conn := GetClient(cfg)
+			defer func() { _ = conn.Close() }()
+
+			if _, err := client.ForgetNode(context.Background(), &pb.ForgetNodeRequest{NodeName: args[0]}); err != nil {
+				log.Fatalf("Failed: %v", err)
+			}
+			fmt.Printf("%s: forgotten\n", args[0])
+		},
+	}
 }
 
 // ClusterStatus prints the master cluster's composition and current leader.

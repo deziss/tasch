@@ -102,6 +102,11 @@ type Config struct {
 	Partitions []PartitionConfig `yaml:"partitions"`
 	Accounts   []AccountConfig   `yaml:"accounts"`
 
+	// JobVisibility is who may see a job's status, output and logs besides its owner and admins:
+	// JobVisibilityOwn for nobody, JobVisibilityAccount for the direct members of its account.
+	// Cancelling always needs the owner or an admin.
+	JobVisibility string `yaml:"job_visibility"`
+
 	// Preemption lets an urgent job take a busy node by evicting lower-priority work.
 	Preemption PreemptionConfig `yaml:"preemption"`
 
@@ -113,6 +118,12 @@ type Config struct {
 	// home directories, JupyterLab/VS Code lifecycle, per-user env, and TTL/idle cleanup).
 	Workspace WorkspaceConfig `yaml:"workspace"`
 }
+
+// Values of Config.JobVisibility.
+const (
+	JobVisibilityOwn     = "own"
+	JobVisibilityAccount = "account"
+)
 
 // WorkspaceConfig configures the workspace provisioning and lifecycle subsystem.
 type WorkspaceConfig struct {
@@ -592,6 +603,7 @@ func DefaultConfig() *Config {
 			MaxCPUs:                   16,
 			MaxMemoryMB:               65536,
 		},
+		JobVisibility: JobVisibilityOwn,
 		Preemption: PreemptionConfig{
 			// Off, because it throws away work in progress. The numbers are the defaults that
 			// apply once it is switched on.
@@ -955,6 +967,13 @@ func (c *Config) Validate() error {
 	}
 	if err := c.validateAccounts(); err != nil {
 		return err
+	}
+
+	switch c.JobVisibility {
+	case JobVisibilityOwn, JobVisibilityAccount:
+	default:
+		return fmt.Errorf("job_visibility must be %q or %q (got %q)",
+			JobVisibilityOwn, JobVisibilityAccount, c.JobVisibility)
 	}
 
 	switch c.Sandbox.Mode {

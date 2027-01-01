@@ -10,6 +10,8 @@
 //
 //   - the file was not rewritten from some point on, with new hashes;
 //   - its end was not cut off, or the whole log replaced by a new one;
+//   - its oldest records were not removed: someone who can append can add a retention record that
+//     accounts for the gap, and anchors older than the new start are then not compared;
 //   - a record is true: whoever controls the daemon can write what they like;
 //   - a recovery record marks a real crash. Cutting the last line in half looks the same, so
 //     Report lists every recovery for someone to look at.

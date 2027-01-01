@@ -34,7 +34,8 @@ type Head struct {
 
 // VerifyOptions adjusts Verify.
 type VerifyOptions struct {
-	// Anchors are heads that were kept elsewhere. Each must still be in the log.
+	// Anchors are heads that were kept elsewhere. Each must still be in the log, unless it is
+	// older than where the log now starts.
 	Anchors []Head
 	// AllowMissingStart accepts a log that does not begin at record 1 and has no record of
 	// retention removing the start, for checking a single rotated file.

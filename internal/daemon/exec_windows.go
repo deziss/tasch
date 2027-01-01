@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -67,12 +66,10 @@ func buildCommand(ctx context.Context, command string, env []string) (*exec.Cmd,
 		cmd = exec.CommandContext(ctx, "cmd.exe", "/d", "/s", "/c", command)
 	}
 
-	// cmd.Env replaces the environment rather than extending it, so the node's own variables have to
-	// be carried over explicitly. Jobs are expected to see them - that is what the worker does on
-	// every platform, and it is the only reason things like SystemRoot, ComSpec and a machine-wide
-	// CUDA_PATH reach a job at all - with the job's own values last so they win. os/exec removes the
-	// resulting duplicates case-insensitively, keeping the later entry.
-	cmd.Env = append(os.Environ(), env...)
+	// The environment is complete as given: jobEnvironment has already carried over the node
+	// variables a Windows process needs (SystemRoot, ComSpec and so on). Adding os.Environ() here
+	// would hand the job the worker's token along with them.
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow: true,
 		// CREATE_SUSPENDED is what makes confinement race-free; startConfined resumes the process

@@ -86,7 +86,9 @@ func requireNamespaces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("locate test binary: %v", err)
 	}
-	mountProbe := exec.Command(self, "sandbox-mount-probe", "-test.run=TestSandboxMountProbe")
+	// No argument may come before the flag: parsing stops at the first one that is not a flag, so
+	// the child would ignore -test.run, run this whole suite, fail, and make every test here skip.
+	mountProbe := exec.Command(self, "-test.run=^TestSandboxMountProbe$")
 	mountProbe.SysProcAttr = sandboxProbeProcAttr()
 	mountProbe.Env = append(os.Environ(), sandboxProbeEnv+"=1")
 	var stderr bytes.Buffer
@@ -465,4 +467,106 @@ func TestStrictSandboxExposesGPUsOnlyWhenPinned(t *testing.T) {
 func lastLine(out string) string {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	return lines[len(lines)-1]
+}
+
+// Strict mode ignored masked_paths entirely, so a path an operator had asked to hide was readable
+// whenever it sat under something bound into the sandbox.
+func TestStrictSandboxAppliesMaskedPaths(t *testing.T) {
+	requireNamespaces(t)
+
+	shared := dirOutsideTmp(t)
+	hidden := filepath.Join(shared, "private")
+	if err := os.Mkdir(hidden, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for path, body := range map[string]string{
+		filepath.Join(shared, "data"):  "shared-data",
+		filepath.Join(hidden, "token"): "super-secret-token",
+		filepath.Join(shared, "key"):   "super-secret-key",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A masked path that is a symlink has to hide what it points at.
+	link := filepath.Join(shared, "link")
+	if err := os.Symlink(filepath.Join(shared, "key"), link); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := sandboxCfg(t, config.SandboxStrict)
+	cfg.Sandbox.WritablePaths = []string{shared}
+	cfg.Sandbox.MaskedPaths = []string{hidden, link}
+	out, err := runSandboxed(t, cfg, "cat "+shared+"/data "+hidden+"/token "+shared+"/key 2>&1; true", nil)
+	if err != nil {
+		t.Fatalf("job failed to run: %v (output %q)", err, out)
+	}
+	if !strings.Contains(out, "shared-data") {
+		t.Errorf("the writable path itself is gone: %q", out)
+	}
+	if strings.Contains(out, "super-secret") {
+		t.Errorf("a masked path was readable in strict mode: %q", out)
+	}
+}
+
+// The files the config names as credentials are hidden without anyone listing them.
+func TestSandboxHidesConfiguredCredentials(t *testing.T) {
+	requireNamespaces(t)
+	for _, mode := range []string{config.SandboxPrivate, config.SandboxStrict} {
+		t.Run(mode, func(t *testing.T) {
+			dir := dirOutsideTmp(t)
+			cfg := sandboxCfg(t, mode)
+			cfg.Sandbox.WritablePaths = []string{dir}
+			cfg.TLS.KeyFile = filepath.Join(dir, "tls.key")
+			cfg.Gossip.KeyFile = filepath.Join(dir, "gossip.key")
+			cfg.Auth.PrincipalsFile = filepath.Join(dir, "principals.yaml")
+			for _, f := range []string{cfg.TLS.KeyFile, cfg.Gossip.KeyFile, cfg.Auth.PrincipalsFile} {
+				if err := os.WriteFile(f, []byte("super-secret"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := runSandboxed(t, cfg, "cat "+dir+"/* 2>&1; echo done", nil)
+			if err != nil || !strings.Contains(out, "done") {
+				t.Fatalf("job failed to run: %v (output %q)", err, out)
+			}
+			if strings.Contains(out, "super-secret") {
+				t.Errorf("a credential file was readable: %q", out)
+			}
+		})
+	}
+}
+
+// Binding the whole of /etc put /etc/tasch, and every other service's configuration, in front of
+// the job. Only what a shell, a resolver and a TLS client read is bound now.
+func TestStrictSandboxBindsOnlyTheEtcAJobNeeds(t *testing.T) {
+	requireNamespaces(t)
+	cfg := sandboxCfg(t, config.SandboxStrict)
+	out, err := runSandboxed(t, cfg,
+		"test -r /etc/passwd && echo passwd-ok; test -e /etc/shadow && echo shadow-visible; "+
+			"test -e /etc/fstab && echo fstab-visible; test -e /etc/tasch && echo tasch-visible; "+
+			"test -s /etc/resolv.conf && echo resolv-ok; true", nil)
+	if err != nil {
+		t.Fatalf("job failed to run: %v (output %q)", err, out)
+	}
+	if !strings.Contains(out, "passwd-ok") {
+		t.Errorf("/etc/passwd is missing: %q", out)
+	}
+	if strings.Contains(out, "visible") {
+		t.Errorf("more of /etc than a job needs is exposed: %q", out)
+	}
+	if info, statErr := os.Stat("/etc/resolv.conf"); statErr == nil && info.Size() > 0 && !strings.Contains(out, "resolv-ok") {
+		t.Errorf("the job cannot resolve names: %q", out)
+	}
+}
+
+// dirOutsideTmp is t.TempDir for a test that binds the directory into a sandbox: both modes mount
+// a private /tmp, which would hide the directory and make any "is it hidden" assertion pass.
+func dirOutsideTmp(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/var/tmp", "tasch-sandbox-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
 }

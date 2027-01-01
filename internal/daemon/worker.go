@@ -406,10 +406,7 @@ func StartWorker(cfg *config.Config) (cancel func(), err error) {
 					stdout := newCappedBuffer(outputLimit)
 					stderr := newCappedBuffer(outputLimit)
 
-					env := os.Environ()
-					for k, v := range p.EnvVars {
-						env = append(env, fmt.Sprintf("%s=%s", k, v))
-					}
+					env := jobEnvironment(os.Environ(), cfg.PassEnv, p.EnvVars)
 
 					// Isolate the job. Unlike the cgroup below, a failure here is fatal to the
 					// job: a cluster configured to sandbox its work must not quietly stop doing

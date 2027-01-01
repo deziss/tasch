@@ -65,6 +65,11 @@ type Config struct {
 	// against a fork bomb taking a worker down. 0 uses the built-in default.
 	MaxPIDsPerJob int `yaml:"max_pids_per_job"`
 
+	// PassEnv names variables from the worker's own environment to hand to its jobs, beyond the
+	// few every process needs (PATH, HOME, locale and the like). A trailing * matches any suffix.
+	// Jobs used to inherit everything, which included the worker's access token.
+	PassEnv []string `yaml:"pass_env"`
+
 	// Shell is the interpreter a job's command string is handed to on this node: "auto" (the
 	// default, and the platform default for that OS), "cmd" or "powershell" on Windows, "sh" or
 	// "bash" on Unix. A job can override it for itself with the TASCH_SHELL environment variable,
@@ -83,6 +88,9 @@ type Config struct {
 	ClientToken string `yaml:"client_token"`
 
 	clientTokenRef string
+
+	// sourcePath is the file this config was loaded from, empty for the defaults.
+	sourcePath string
 
 	// Sandbox confines what a job can see and touch on the worker.
 	Sandbox SandboxConfig `yaml:"sandbox"`
@@ -343,7 +351,21 @@ const (
 // interpreter and its shared libraries to load. Anything absent is skipped, so the same list
 // works on a merged-/usr distribution and an older split one.
 var defaultReadOnlyPaths = []string{
-	"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/etc", "/opt",
+	"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32", "/opt",
+}
+
+// etcPaths are the parts of /etc a job needs: accounts, name resolution, the dynamic linker, TLS
+// roots, the clock, and GPU driver configuration. /etc is not bound whole because it also holds
+// /etc/tasch and every other service's configuration.
+var etcPaths = []string{
+	"/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/hosts", "/etc/host.conf",
+	"/etc/resolv.conf", "/etc/gai.conf", "/etc/services", "/etc/protocols",
+	"/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/alternatives",
+	"/etc/ssl/certs", "/etc/ssl/openssl.cnf", "/etc/ssl/cert.pem", "/etc/pki/tls/certs",
+	"/etc/pki/tls/cert.pem", "/etc/pki/ca-trust/extracted", "/etc/ca-certificates",
+	"/etc/localtime", "/etc/timezone", "/etc/locale.alias", "/etc/mime.types",
+	"/etc/profile", "/etc/profile.d", "/etc/bash.bashrc", "/etc/bashrc", "/etc/inputrc",
+	"/etc/fonts", "/etc/os-release", "/etc/OpenCL", "/etc/vulkan", "/etc/glvnd", "/etc/nvidia",
 }
 
 // WantsGPUDevices reports whether GPU device nodes should be exposed, defaulting to true.
@@ -356,7 +378,7 @@ func (s SandboxConfig) ResolvedReadOnlyPaths() []string {
 	if len(s.ReadOnlyPaths) > 0 {
 		return s.ReadOnlyPaths
 	}
-	return defaultReadOnlyPaths
+	return append(append([]string{}, defaultReadOnlyPaths...), etcPaths...)
 }
 
 // ResolvedScratchDir returns where per-job working directories are created.
@@ -617,6 +639,21 @@ func (c *Config) LogPath() string {
 	return ""
 }
 
+// CredentialFiles lists the files this config names that hold a key or a token, including the config
+// file itself. Sandboxed jobs are kept away from all of them.
+func (c *Config) CredentialFiles() []string {
+	var files []string
+	for _, f := range []string{c.sourcePath, c.TLS.KeyFile, c.Gossip.KeyFile, c.Auth.PrincipalsFile} {
+		if f == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(f); err == nil {
+			files = append(files, abs)
+		}
+	}
+	return files
+}
+
 // GRPCAddr returns the master gRPC address from config.
 func (c *Config) GRPCAddr() string {
 	return fmt.Sprintf("%s:%d", c.MasterAddr, c.Ports.GRPC)
@@ -661,6 +698,7 @@ func LoadConfig(path string) (*Config, error) {
 	// must agree on one spelling, and a Windows host's `node_name: DESKTOP-1A2B3C` would
 	// otherwise arrive at each of them in whatever case the file happened to use.
 	cfg.NodeName = CanonicalNodeName(cfg.NodeName)
+	cfg.sourcePath = path
 
 	// A token may be stored as a reference into the OS-protected secret store rather than inline.
 	// Resolving it here means every consumer - the CLI, the worker, the gRPC interceptor - sees a
@@ -816,6 +854,13 @@ func (c *Config) Validate() error {
 	case "", "auto", "sh", "bash", "cmd", "powershell", "pwsh":
 	default:
 		return fmt.Errorf("shell must be one of auto, sh, bash, cmd, powershell (got %q)", c.Shell)
+	}
+
+	for _, name := range c.PassEnv {
+		if strings.HasPrefix(strings.ToUpper(name), "TASCH_") {
+			return fmt.Errorf("pass_env cannot include %q: TASCH_ variables hold this node's own "+
+				"settings and credentials and are never passed to jobs", name)
+		}
 	}
 
 	if c.API.Enabled {

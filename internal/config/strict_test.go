@@ -112,3 +112,16 @@ func TestValidateRejectsAPITLSWithoutTLS(t *testing.T) {
 		t.Errorf("err = %v, want one naming tls.enabled", err)
 	}
 }
+
+func TestValidateRejectsPassingTaschVariables(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Role = "worker"
+	cfg.PassEnv = []string{"HF_HOME"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("an ordinary pass_env entry was rejected: %v", err)
+	}
+	cfg.PassEnv = []string{"TASCH_AUTH_TOKEN"}
+	if err := cfg.Validate(); err == nil {
+		t.Error("pass_env accepted the worker's own token")
+	}
+}

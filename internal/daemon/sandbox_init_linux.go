@@ -197,6 +197,32 @@ func maskPath(path, scratch string, scratchFD int) error {
 		syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "")
 }
 
+// maskInRoot hides a host path inside a staged rootfs, if anything bound into it exposes it.
+//
+// The path is resolved on the host first. Inside the staged tree an absolute symlink still points
+// at the host's filesystem, so mounting over the link would cover the wrong file and leave the
+// target readable through its real name.
+func maskInRoot(root, path string) error {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil // not on this host, so nothing bound can contain it
+	}
+	target := filepath.Join(root, resolved)
+	info, err := os.Lstat(target)
+	if err != nil {
+		return nil // not visible in the sandbox
+	}
+	if info.IsDir() {
+		err = coverPath(target)
+	} else {
+		err = syscall.Mount("/dev/null", target, "", syscall.MS_BIND, "")
+	}
+	if err != nil {
+		return fmt.Errorf("mask %s: %w", path, err)
+	}
+	return nil
+}
+
 // under reports whether path is inside dir.
 func under(path, dir string) bool {
 	rel, err := filepath.Rel(dir, path)
@@ -237,6 +263,12 @@ func buildStrictRoot(spec *sandboxSpec) error {
 	}
 	for _, p := range spec.Writable {
 		if err := bindInto(root, p, false, true); err != nil {
+			return err
+		}
+	}
+
+	for _, p := range spec.Masked {
+		if err := maskInRoot(root, p); err != nil {
 			return err
 		}
 	}

@@ -97,14 +97,27 @@ func newSandbox(cfg *config.Config, jobID string, env map[string]string) (*sandb
 		sb.spec.RootStage = stage
 		sb.spec.WorkdirIn = sandboxWorkdir
 		sb.spec.ReadOnly = cfg.Sandbox.ResolvedReadOnlyPaths()
+		// Only what is bound is visible, so usually none of these exist in the new root. They
+		// matter when an operator binds something that contains one, such as the whole of /etc.
+		sb.spec.Masked = append(credentialPaths(cfg), sb.spec.Masked...)
 	} else {
 		// In private mode the host filesystem stays visible, so the account's home and Tasch's
 		// own state directory are masked explicitly. Without this a job could read the token it
 		// would need to impersonate the worker.
-		sb.spec.Masked = append(defaultMaskedPaths(), sb.spec.Masked...)
+		sb.spec.Masked = append(append(defaultMaskedPaths(), credentialPaths(cfg)...), sb.spec.Masked...)
 	}
 
 	return sb, nil
+}
+
+// credentialPaths are where this node keeps its own secrets: the directories Tasch uses, and every
+// file the config names as holding a key or a token, wherever that is.
+func credentialPaths(cfg *config.Config) []string {
+	paths := append([]string{"/etc/tasch", "/var/lib/tasch"}, cfg.CredentialFiles()...)
+	if dir, err := config.StateDir(); err == nil {
+		paths = append(paths, dir)
+	}
+	return paths
 }
 
 // defaultMaskedPaths are the host directories private mode hides even when the operator

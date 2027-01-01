@@ -409,7 +409,7 @@ func TestSandboxGPUDevicesDefaultsOn(t *testing.T) {
 // can find a shell.
 func TestSandboxReadOnlyPathsFallBackToSystemDirs(t *testing.T) {
 	paths := (SandboxConfig{}).ResolvedReadOnlyPaths()
-	for _, want := range []string{"/usr", "/bin", "/lib", "/etc"} {
+	for _, want := range []string{"/usr", "/bin", "/lib", "/etc/passwd"} {
 		found := false
 		for _, p := range paths {
 			if p == want {
@@ -419,6 +419,13 @@ func TestSandboxReadOnlyPathsFallBackToSystemDirs(t *testing.T) {
 		}
 		if !found {
 			t.Fatalf("default read-only paths %v are missing %s", paths, want)
+		}
+	}
+
+	// The whole of /etc would hand every job the daemon's own config, tokens included.
+	for _, p := range paths {
+		if p == "/etc" {
+			t.Fatalf("default read-only paths %v expose all of /etc", paths)
 		}
 	}
 

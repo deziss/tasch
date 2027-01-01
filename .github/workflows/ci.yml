@@ -190,6 +190,43 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo packaging/check-unit.sh /tmp/tasch
 
+  # Real processes again, but killed, frozen and given broken disks while clients use them.
+  chaos:
+    name: Fault tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      # The full-disk test mounts its disk in an unprivileged user namespace, which Ubuntu 24.04
+      # restricts. TASCH_REQUIRE_CHAOS turns anything that is still missing into a failure.
+      - name: Prepare the runner
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy strace
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # `go vet ./...` does not see files behind a build tag.
+      - run: go vet -tags chaos ./test/chaos
+
+      - name: Inject faults
+        env:
+          TASCH_REQUIRE_CHAOS: "1"
+          TASCH_CHAOS_DIR: ${{ runner.temp }}/chaos
+        run: |
+          mkdir -p "$TASCH_CHAOS_DIR"
+          go test -tags chaos ./test/chaos -v -count=1 -timeout 12m
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: chaos-data
+          path: ${{ runner.temp }}/chaos
+          retention-days: 14
+
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ubuntu-latest

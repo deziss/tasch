@@ -1,0 +1,55 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: Kill cycles over all scenarios
+        default: "1000"
+      seed:
+        description: Seed of the fault schedule (0 picks one)
+        default: "0"
+
+permissions:
+  contents: read
+
+env:
+  # Keep equal to ci.yml.
+  GO_VERSION: "1.27.5"
+
+jobs:
+  # The same tests as the "Fault tests" job in ci.yml, with many more kills.
+  chaos:
+    name: Fault tests, long
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Prepare the runner
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy strace
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Inject faults
+        env:
+          TASCH_REQUIRE_CHAOS: "1"
+          TASCH_CHAOS_DIR: ${{ runner.temp }}/chaos
+          TASCH_CHAOS_CYCLES: ${{ inputs.cycles || '1000' }}
+          TASCH_CHAOS_SEED: ${{ inputs.seed || '0' }}
+        run: |
+          mkdir -p "$TASCH_CHAOS_DIR"
+          go test -tags chaos ./test/chaos -v -count=1 -timeout 170m
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: chaos-data
+          path: ${{ runner.temp }}/chaos
+          retention-days: 14

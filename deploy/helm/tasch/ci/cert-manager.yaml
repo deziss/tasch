@@ -1,0 +1,4 @@
+tls:
+  server: {secretName: ""}
+  worker: {secretName: ""}
+  certManager: {enabled: true, selfSigned: true}

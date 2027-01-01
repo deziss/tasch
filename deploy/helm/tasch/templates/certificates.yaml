@@ -1,0 +1,82 @@
+{{- if .Values.tls.certManager.enabled }}
+{{- $full := include "tasch.fullname" . -}}
+{{- $cm := .Values.tls.certManager -}}
+{{- $issuer := $cm.issuerRef -}}
+{{- $labels := include "tasch.labels" (dict "root" . "component" "tls") -}}
+{{- if $cm.selfSigned }}
+{{- $issuer = dict "name" (printf "%s-ca" $full) "kind" "Issuer" "group" "cert-manager.io" }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $full }}-selfsigned
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $full }}-ca
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  isCA: true
+  commonName: {{ $full }}-ca
+  secretName: {{ $full }}-ca
+  duration: 87600h
+  privateKey: {algorithm: ECDSA, size: 256}
+  issuerRef: {name: {{ $full }}-selfsigned, kind: Issuer, group: cert-manager.io}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $full }}-ca
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ $full }}-ca
+---
+{{- end }}
+{{- $services := list (printf "%s-master" $full) (printf "%s-master-headless" $full) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $full }}-server
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  secretName: {{ include "tasch.serverTLSSecret" . }}
+  duration: {{ $cm.duration }}
+  renewBefore: {{ $cm.renewBefore }}
+  privateKey: {algorithm: ECDSA, size: 256}
+  usages: [digital signature, server auth]
+  dnsNames:
+    # localhost is for the CLI through "kubectl port-forward".
+    - localhost
+    {{- range $services }}
+    - {{ . }}
+    - {{ . }}.{{ $.Release.Namespace }}.svc
+    {{- end }}
+  issuerRef:
+    {{- toYaml $issuer | nindent 4 }}
+{{- if .Values.worker.enabled }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $full }}-worker
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  secretName: {{ include "tasch.workerTLSSecret" . }}
+  commonName: {{ $full }}-worker
+  duration: {{ $cm.duration }}
+  renewBefore: {{ $cm.renewBefore }}
+  privateKey: {algorithm: ECDSA, size: 256}
+  usages: [digital signature, client auth]
+  issuerRef:
+    {{- toYaml $issuer | nindent 4 }}
+{{- end }}
+{{- end }}

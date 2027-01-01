@@ -1,0 +1,5 @@
+worker:
+  allowRelaxedPodSecurity: true
+  sandbox: {mode: strict, network: none, writablePaths: [/data]}
+  extraVolumes: [{name: data-set, emptyDir: {}}]
+  extraVolumeMounts: [{name: data-set, mountPath: /data}]

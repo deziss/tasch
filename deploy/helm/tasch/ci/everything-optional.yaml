@@ -1,0 +1,18 @@
+master:
+  persistence: {size: 1Gi, storageClassName: fast}
+  podDisruptionBudget: {enabled: true}
+  priorityClassName: system-cluster-critical
+  podAnnotations: {example.com/note: "x"}
+  extraConfig:
+    partitions: [{name: batch, default: true}]
+    accounts: [{name: research, users: [alice], max_gpus: 4}]
+    preemption: {enabled: true}
+worker:
+  updateStrategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 1}}
+  extraEnv: [{name: HTTPS_PROXY, value: "http://proxy:3128"}]
+  extraConfig: {pass_env: [HTTPS_PROXY], max_pids_per_job: 512}
+networkPolicy:
+  clientFrom: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: tools}}}]
+  metricsFrom: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
+serviceMonitor: {enabled: true, labels: {release: prom}}
+imagePullSecrets: [{name: regcred}]

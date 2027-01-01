@@ -1,0 +1,95 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $full := include "tasch.fullname" . -}}
+{{- $np := .Values.networkPolicy -}}
+{{- $master := include "tasch.selector" (dict "root" . "component" "master") -}}
+{{- $worker := include "tasch.selector" (dict "root" . "component" "worker") -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-master
+  labels:
+    {{- include "tasch.labels" (dict "root" . "component" "master") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- $master | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- $worker | nindent 14 }}
+      ports:
+        - {port: 50051, protocol: TCP}
+        - {port: 7946, protocol: TCP}
+        - {port: 7946, protocol: UDP}
+    {{- with $np.clientFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - {port: 50051, protocol: TCP}
+    {{- end }}
+    {{- with $np.metricsFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - {port: 9090, protocol: TCP}
+    {{- end }}
+  egress:
+    # Workers listen for gossip on a port of their own choosing.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- $worker | nindent 14 }}
+    - ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+{{- if .Values.worker.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-worker
+  labels:
+    {{- include "tasch.labels" (dict "root" . "component" "worker") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- $worker | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Gossip, and the jobs of one distributed run talking to each other: any port.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- $master | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- $worker | nindent 14 }}
+    {{- with $np.metricsFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - {port: 9090, protocol: TCP}
+    {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- $master | nindent 14 }}
+      ports:
+        - {port: 50051, protocol: TCP}
+        - {port: 7946, protocol: TCP}
+        - {port: 7946, protocol: UDP}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- $worker | nindent 14 }}
+    - ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    {{- with $np.workerEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}

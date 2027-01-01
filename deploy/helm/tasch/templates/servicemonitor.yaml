@@ -1,0 +1,25 @@
+{{- if .Values.serviceMonitor.enabled }}
+{{- $full := include "tasch.fullname" . -}}
+{{- range $component := list "master" "worker" }}
+{{- if or (eq $component "master") $.Values.worker.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $full }}-{{ $component }}
+  labels:
+    {{- include "tasch.labels" (dict "root" $ "component" $component) | nindent 4 }}
+    {{- with $.Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "tasch.selector" (dict "root" $ "component" $component) | nindent 6 }}
+      tasch.deziss.com/metrics: "true"
+  endpoints:
+    - port: metrics
+      interval: {{ $.Values.serviceMonitor.interval }}
+{{- end }}
+{{- end }}
+{{- end }}

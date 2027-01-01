@@ -1,0 +1,9 @@
+# The values no install can do without. The other files in this directory add to these.
+auth:
+  principalsSecret: {name: tasch-principals}
+  workerTokenSecret: {name: tasch-worker-token}
+gossip:
+  secret: {name: tasch-gossip}
+tls:
+  server: {secretName: tasch-server-tls}
+  worker: {secretName: tasch-worker-tls}

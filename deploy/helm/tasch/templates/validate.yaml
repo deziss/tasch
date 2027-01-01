@@ -1,0 +1,58 @@
+{{- /* Renders nothing. Refuses combinations that would be unsafe or would not work. */ -}}
+{{- if gt (int .Values.master.replicas) 1 -}}
+{{- fail "master.replicas: this version of the chart runs one master. Several masters come with a later version." -}}
+{{- end -}}
+
+{{- if not .Values.auth.principalsSecret.name -}}
+{{- fail "auth.principalsSecret.name is required: a Secret listing who may log in. See the chart's README." -}}
+{{- end -}}
+{{- if not .Values.gossip.secret.name -}}
+{{- fail "gossip.secret.name is required: a Secret holding the gossip key. See the chart's README." -}}
+{{- end -}}
+{{- $cm := .Values.tls.certManager -}}
+{{- if $cm.enabled -}}
+{{- if not (or $cm.selfSigned $cm.issuerRef.name) -}}
+{{- fail "tls.certManager needs issuerRef.name, or selfSigned: true" -}}
+{{- end -}}
+{{- else -}}
+{{- if not .Values.tls.server.secretName -}}
+{{- fail "tls.server.secretName is required (tls.crt, tls.key, ca.crt), unless tls.certManager.enabled is true" -}}
+{{- end -}}
+{{- if and .Values.worker.enabled (not .Values.tls.worker.secretName) -}}
+{{- fail "tls.worker.secretName is required (tls.crt, tls.key, ca.crt), unless tls.certManager.enabled is true" -}}
+{{- end -}}
+{{- end -}}
+
+{{- range $role, $extra := dict "master" .Values.master.extraConfig "worker" .Values.worker.extraConfig -}}
+{{- range $key := list "role" "node_name" "master_addr" "master_addrs" "client_token" "ports" "metrics_bind" "tls" "auth" "gossip" "ha" "sandbox" "api" "workspace" -}}
+{{- if hasKey $extra $key -}}
+{{- fail (printf "%s.extraConfig.%s is set by the chart and cannot be overridden" $role $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- if .Values.worker.enabled -}}
+{{- $w := .Values.worker -}}
+{{- if not .Values.auth.workerTokenSecret.name -}}
+{{- fail "auth.workerTokenSecret.name is required: a Secret holding the workers' token" -}}
+{{- end -}}
+{{- if include "tasch.relaxed" . -}}
+{{- if not $w.allowRelaxedPodSecurity -}}
+{{- fail "worker.sandbox and worker.jobLimits do not work in the default pod. Read the chart's README, then set worker.allowRelaxedPodSecurity=true to accept a less restricted worker pod." -}}
+{{- end -}}
+{{- if $w.hostUsers -}}
+{{- fail "worker.hostUsers must stay false when the worker pod is relaxed: the user namespace is what keeps its root away from the node" -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $w.jobLimits "cgroupOptions" -}}
+{{- if semverCompare "<1.38.0-0" .Capabilities.KubeVersion.Version -}}
+{{- fail "worker.jobLimits=cgroupOptions needs Kubernetes 1.38 with the CgroupOptions feature gate" -}}
+{{- end -}}
+{{- end -}}
+{{- if and (eq $w.jobLimits "runtimeClass") (not $w.runtimeClassName) -}}
+{{- fail "worker.jobLimits=runtimeClass needs worker.runtimeClassName, naming a containerd handler with cgroup_writable" -}}
+{{- end -}}
+{{- if and $w.gpu.enabled (not $w.image.repository) -}}
+{{- fail "worker.gpu needs worker.image: the published image is Alpine, where the injected nvidia-smi cannot run, so no GPU would be found. Use a glibc image that contains tasch." -}}
+{{- end -}}
+{{- end -}}

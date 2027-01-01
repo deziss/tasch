@@ -1,0 +1,137 @@
+{{- $full := include "tasch.fullname" . -}}
+{{- $m := .Values.master -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $full }}-master
+  labels:
+    {{- include "tasch.labels" (dict "root" . "component" "master") | nindent 4 }}
+spec:
+  replicas: {{ int $m.replicas }}
+  serviceName: {{ $full }}-master-headless
+  selector:
+    matchLabels:
+      {{- include "tasch.selector" (dict "root" . "component" "master") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tasch.labels" (dict "root" . "component" "master") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmaps.yaml") . | sha256sum }}
+        {{- with $m.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ $full }}-master
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostUsers: {{ $m.hostUsers }}
+      terminationGracePeriodSeconds: {{ int $m.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "tasch.podSecurityContext" . | nindent 8 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $m.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $m.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $m.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $m.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      containers:
+        - name: master
+          image: {{ include "tasch.image" (dict "root" .) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["start", "--config", "/etc/tasch/config.yaml"]
+          env:
+            - {name: TASCH_DATA_DIR, value: /var/lib/tasch}
+          ports:
+            - {name: grpc, containerPort: 50051}
+            - {name: gossip-tcp, containerPort: 7946, protocol: TCP}
+            - {name: gossip-udp, containerPort: 7946, protocol: UDP}
+            - {name: metrics, containerPort: 9090}
+          securityContext:
+            {{- include "tasch.lockedDown" . | nindent 12 }}
+            capabilities:
+              drop: [ALL]
+          # The port opens once the saved state is loaded, which can take a while.
+          startupProbe:
+            httpGet: {path: /health, port: metrics}
+            periodSeconds: 5
+            failureThreshold: 60
+          # 503 once the scheduling loop has not run for 30 seconds: only a restart helps.
+          livenessProbe:
+            httpGet: {path: /health, port: metrics}
+            periodSeconds: 10
+            failureThreshold: 3
+          # 503 while changes cannot be saved, when the master takes no work.
+          readinessProbe:
+            httpGet: {path: /ready, port: metrics}
+            periodSeconds: 5
+          resources:
+            {{- toYaml $m.resources | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/tasch}
+            - {name: tmp, mountPath: /tmp}
+            - {name: config, mountPath: /etc/tasch/config.yaml, subPath: config.yaml, readOnly: true}
+            - {name: config, mountPath: /etc/tasch/client.yaml, subPath: client.yaml, readOnly: true}
+            - {name: auth, mountPath: /etc/tasch/auth, readOnly: true}
+            - {name: gossip, mountPath: /etc/tasch/gossip, readOnly: true}
+            - {name: tls, mountPath: /etc/tasch/tls, readOnly: true}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 64Mi}
+        - name: config
+          configMap:
+            name: {{ $full }}-master
+        - name: auth
+          secret:
+            secretName: {{ .Values.auth.principalsSecret.name }}
+            defaultMode: 0440
+            items: [{key: {{ .Values.auth.principalsSecret.key | quote }}, path: principals.yaml}]
+        - name: gossip
+          secret:
+            secretName: {{ .Values.gossip.secret.name }}
+            defaultMode: 0440
+            items: [{key: {{ .Values.gossip.secret.key | quote }}, path: gossip.key}]
+        - name: tls
+          secret:
+            secretName: {{ include "tasch.serverTLSSecret" . }}
+            defaultMode: 0440
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "tasch.selector" (dict "root" . "component" "master") | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $m.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $m.persistence.size }}
+{{- if $m.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $full }}-master
+  labels:
+    {{- include "tasch.labels" (dict "root" . "component" "master") | nindent 4 }}
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "tasch.selector" (dict "root" . "component" "master") | nindent 6 }}
+{{- end }}

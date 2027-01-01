@@ -223,12 +223,12 @@ func (gs *GlobalScheduler) EnqueueWithLimit(jobs []*Job, limit int) error {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 	if limit > 0 && gs.queue.Len()+len(jobs) > limit {
-		return fmt.Errorf("queue full: %d jobs would exceed the limit of %d, with %d already queued",
-			len(jobs), limit, gs.queue.Len())
+		return fmt.Errorf("%w: %d jobs would exceed the limit of %d, with %d already queued",
+			ErrQueueFull, len(jobs), limit, gs.queue.Len())
 	}
 	for _, job := range jobs {
 		if _, exists := gs.jobs[job.ID]; exists {
-			return fmt.Errorf("job %s already exists", job.ID)
+			return fmt.Errorf("job %s %w", job.ID, ErrJobExists)
 		}
 	}
 

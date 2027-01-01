@@ -216,13 +216,13 @@ func (gs *GlobalScheduler) Enqueue(job *Job) error {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 	if gs.MaxQueueSize > 0 && gs.queue.Len() >= gs.MaxQueueSize {
-		return fmt.Errorf("queue full (%d jobs)", gs.MaxQueueSize)
+		return fmt.Errorf("%w (%d jobs)", ErrQueueFull, gs.MaxQueueSize)
 	}
 	// Reject a duplicate ID rather than overwriting. Both gs.jobs and the BoltDB bucket were
 	// last-write-wins, so a collision silently cross-linked two users' jobs: results, logs, and
 	// resource releases landed on the wrong one.
 	if _, exists := gs.jobs[job.ID]; exists {
-		return fmt.Errorf("job %s already exists", job.ID)
+		return fmt.Errorf("job %s %w", job.ID, ErrJobExists)
 	}
 	job.State = StateQueued
 	gs.jobs[job.ID] = job
@@ -357,17 +357,17 @@ func (gs *GlobalScheduler) Requeue(jobID string, incrementRetry bool) (*Job, err
 	defer gs.mu.Unlock()
 	job, ok := gs.jobs[jobID]
 	if !ok {
-		return nil, fmt.Errorf("job not found")
+		return nil, ErrJobNotFound
 	}
 	// A job already sitting in the heap must not be pushed onto it a second time. Two heap
 	// entries share one *Job, so job.index names only one of them: a later heap.Remove using
 	// that index evicts an unrelated job, which is then silently lost while still marked
 	// QUEUED. Duplicate result reports made this reachable in practice.
 	if job.State == StateQueued {
-		return nil, fmt.Errorf("job %s is already queued", jobID)
+		return nil, fmt.Errorf("job %s %w", jobID, ErrAlreadyQueued)
 	}
 	if job.State == StateCancelled {
-		return nil, fmt.Errorf("job %s was cancelled", jobID)
+		return nil, fmt.Errorf("job %s %w", jobID, ErrJobCancelled)
 	}
 	if incrementRetry {
 		job.RetryCount++

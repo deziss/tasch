@@ -1587,8 +1587,9 @@ func (s *schedulerServer) ReportResult(ctx context.Context, req *pb.ReportResult
 	// is for an attempt that no longer owns the job. Acting on it released the *current*
 	// node's allocation and overwrote the live result.
 	//
-	// Attempt 0 means a worker predating the field, so it is accepted for compatibility.
-	if req.Attempt != 0 && job.Attempt != 0 && req.Attempt < job.Attempt {
+	// A result with no attempt is treated as superseded too. It was once accepted for workers
+	// predating the field, which let any caller skip this check by leaving it out.
+	if req.Attempt < job.Attempt {
 		staleResultsTotal.Inc()
 		logging.Job(req.JobId).Warn("ignoring stale result from a superseded dispatch",
 			"reported_attempt", req.Attempt, "current_attempt", job.Attempt)

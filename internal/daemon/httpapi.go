@@ -47,7 +47,7 @@ func startHTTPAPI(srv *schedulerServer, cfg *config.Config, authn *auth.Authenti
 	if cfg.API.Enabled {
 		path, handler := v1connect.NewSchedulerServiceHandler(
 			&connectAPI{srv: srv},
-			connect.WithInterceptors(connectAuthInterceptor(authn)),
+			connect.WithInterceptors(connectAuthInterceptor{authn: authn}),
 		)
 		mux.Handle(path, handler)
 	}
@@ -113,17 +113,44 @@ func startHTTPAPI(srv *schedulerServer, cfg *config.Config, authn *auth.Authenti
 }
 
 // connectAuthInterceptor applies the same token authentication the gRPC interceptors do.
-func connectAuthInterceptor(authn *auth.Authenticator) connect.UnaryInterceptorFunc {
-	return func(next connect.UnaryFunc) connect.UnaryFunc {
-		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			principal, err := authn.PrincipalForHeader(
-				req.Header().Get("Authorization"), req.Spec().Procedure)
-			if err != nil {
-				return nil, connectError(err)
-			}
-			return next(auth.WithPrincipal(ctx, principal), req)
+//
+// It implements the whole connect.Interceptor interface rather than using UnaryInterceptorFunc,
+// whose streaming hooks do nothing: that left StreamLogs unauthenticated.
+type connectAuthInterceptor struct {
+	authn *auth.Authenticator
+}
+
+func (i connectAuthInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+		ctx, err := i.authenticate(ctx, req.Header(), req.Spec())
+		if err != nil {
+			return nil, err
 		}
+		return next(ctx, req)
 	}
+}
+
+func (i connectAuthInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		ctx, err := i.authenticate(ctx, conn.RequestHeader(), conn.Spec())
+		if err != nil {
+			return err
+		}
+		return next(ctx, conn)
+	}
+}
+
+// WrapStreamingClient is part of the interface; this interceptor is only installed on a server.
+func (i connectAuthInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+
+func (i connectAuthInterceptor) authenticate(ctx context.Context, header http.Header, spec connect.Spec) (context.Context, error) {
+	principal, err := i.authn.PrincipalForHeader(header.Get("Authorization"), spec.Procedure)
+	if err != nil {
+		return ctx, connectError(err)
+	}
+	return auth.WithPrincipal(ctx, principal), nil
 }
 
 // withCORS answers browser preflights for the configured origins.

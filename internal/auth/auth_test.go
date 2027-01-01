@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	pb "github.com/deziss/tasch/api/v1"
 	"github.com/deziss/tasch/internal/config"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -192,3 +193,111 @@ type fakeStream struct {
 }
 
 func (f fakeStream) Context() context.Context { return f.ctx }
+
+// TestMissingPrincipalHasNoAccess: a handler reached without passing through an authenticating
+// interceptor must see a caller who can do nothing. It used to see an anonymous admin, which is
+// how the HTTP log stream served any job's output without a token.
+func TestMissingPrincipalHasNoAccess(t *testing.T) {
+	p := FromContext(context.Background())
+	if p == nil {
+		t.Fatal("FromContext returned nil")
+	}
+	if p.Role == RoleAdmin {
+		t.Error("a context with no principal resolved to an admin")
+	}
+	if CanAccessJob(p, "alice") {
+		t.Error("a context with no principal can access alice's job")
+	}
+	if CanAccessJob(p, "") {
+		t.Error("a context with no principal can access an unowned job")
+	}
+	if CanAccessJob(nil, "alice") {
+		t.Error("a nil principal can access a job")
+	}
+}
+
+// TestDisabledAuthAttachesAnonymous: with auth off, the interceptors are what grant anonymous
+// access, so the documented open behaviour is a decision and not a fallthrough.
+func TestDisabledAuthAttachesAnonymous(t *testing.T) {
+	a, err := New(config.DefaultConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var unary *Principal
+	_, err = a.UnaryInterceptor()(context.Background(), nil,
+		&grpc.UnaryServerInfo{FullMethod: "/v1.SchedulerService/SubmitJob"},
+		func(ctx context.Context, _ interface{}) (interface{}, error) {
+			unary = FromContext(ctx)
+			return nil, nil
+		})
+	if err != nil || unary != Anonymous {
+		t.Errorf("unary: principal = %+v, err = %v; want Anonymous", unary, err)
+	}
+
+	var stream *Principal
+	err = a.StreamInterceptor()(nil, &authenticatedStream{ctx: context.Background()},
+		&grpc.StreamServerInfo{FullMethod: "/v1.SchedulerService/StreamLogs"},
+		func(_ interface{}, ss grpc.ServerStream) error {
+			stream = FromContext(ss.Context())
+			return nil
+		})
+	if err != nil || stream != Anonymous {
+		t.Errorf("stream: principal = %+v, err = %v; want Anonymous", stream, err)
+	}
+}
+
+// TestEveryRPCHasARolePolicy walks the service descriptor, so adding an RPC without deciding who
+// may call it fails here instead of shipping open to everyone.
+func TestEveryRPCHasARolePolicy(t *testing.T) {
+	service := pb.File_scheduler_proto.Services().ByName("SchedulerService")
+	if service == nil {
+		t.Fatal("SchedulerService is missing from the descriptor")
+	}
+	methods := service.Methods()
+	for i := 0; i < methods.Len(); i++ {
+		name := "/v1.SchedulerService/" + string(methods.Get(i).Name())
+		if len(rolesForMethod[name]) == 0 {
+			t.Errorf("%s has no role policy", name)
+		}
+	}
+	if got := len(rolesForMethod); got != methods.Len() {
+		t.Errorf("the policy lists %d methods, the service has %d", got, methods.Len())
+	}
+}
+
+// TestRolePolicy is the regression test for user tokens being able to act as workers: any user
+// could subscribe to a node's dispatch stream, which carries every tenant's commands and
+// environment variables, and could report results for jobs they did not run.
+func TestRolePolicy(t *testing.T) {
+	const svc = "/v1.SchedulerService/"
+	cases := []struct {
+		method                         string
+		user, admin, worker, anonymous bool
+	}{
+		{"WatchDispatch", false, true, true, true},
+		{"ReportResult", false, true, true, true},
+		{"AcknowledgeStart", false, true, true, true},
+		{"SubmitJob", true, true, false, true},
+		{"StreamLogs", true, true, false, true},
+		{"CordonNode", false, true, false, true},
+		{"CreateReservation", false, true, false, true},
+		{"ClusterStatus", true, true, true, true},
+		{"SomethingNobodyDeclared", false, false, false, false},
+	}
+	for _, tc := range cases {
+		for _, c := range []struct {
+			p    *Principal
+			want bool
+		}{
+			{&Principal{Name: "u", Role: RoleUser}, tc.user},
+			{&Principal{Name: "a", Role: RoleAdmin}, tc.admin},
+			{&Principal{Name: "w", Role: RoleWorker}, tc.worker},
+			{Anonymous, tc.anonymous},
+		} {
+			if got := authorizeMethod(c.p, svc+tc.method) == nil; got != c.want {
+				t.Errorf("%s calling %s: allowed = %v, want %v", c.p.Role, tc.method, got, c.want)
+			}
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/deziss/tasch/internal/config"
@@ -43,17 +44,23 @@ type Principal struct {
 // Anonymous is the principal used when authentication is disabled.
 var Anonymous = &Principal{Name: "anonymous", Role: RoleAdmin}
 
+// noAccess is the principal of a request nothing authenticated. It has no role, owns no job, and
+// is refused by every check.
+var noAccess = &Principal{Name: "", Role: ""}
+
 type principalKey struct{}
 
 // FromContext returns the authenticated principal for a request.
 //
-// When authentication is disabled there is no principal on the context, and the caller is
-// treated as anonymous with full access — which is the documented, pre-auth behaviour.
+// A context with no principal means the request reached a handler without passing through one of
+// the authenticating interceptors, which is a bug, so the caller gets no access. The anonymous
+// admin used when authentication is disabled is attached explicitly by those interceptors. It was
+// once the fallback here, and a transport that forgot to authenticate was therefore wide open.
 func FromContext(ctx context.Context) *Principal {
 	if p, ok := ctx.Value(principalKey{}).(*Principal); ok && p != nil {
 		return p
 	}
-	return Anonymous
+	return noAccess
 }
 
 // Authenticator verifies bearer tokens against the configured principals.
@@ -134,34 +141,60 @@ func tokenFromMetadata(ctx context.Context) (string, bool) {
 	return token, true
 }
 
-// methodsForWorkers are the only RPCs a worker-role principal may call.
-var methodsForWorkers = map[string]bool{
-	"/v1.SchedulerService/ReportResult":     true,
-	"/v1.SchedulerService/WorkerStatus":     true,
-	"/v1.SchedulerService/WatchDispatch":    true,
-	"/v1.SchedulerService/ClusterStatus":    true,
-	"/v1.SchedulerService/AcknowledgeStart": true,
+const servicePrefix = "/v1.SchedulerService/"
+
+var (
+	submitterRoles = []Role{RoleUser, RoleAdmin}
+	adminRoles     = []Role{RoleAdmin}
+	nodeRoles      = []Role{RoleWorker, RoleAdmin}
+	anyRole        = []Role{RoleUser, RoleAdmin, RoleWorker}
+)
+
+// rolesForMethod says which roles may call each RPC. A method that is not listed is refused for
+// everyone, so a new RPC stays closed until someone decides who it is for.
+//
+// The node RPCs exclude users on purpose: a dispatch stream carries every tenant's commands and
+// environment variables, and a result changes the state of a job the caller may not own.
+var rolesForMethod = map[string][]Role{
+	servicePrefix + "SubmitJob":            submitterRoles,
+	servicePrefix + "SubmitDistributedJob": submitterRoles,
+	servicePrefix + "CancelJob":            submitterRoles,
+	servicePrefix + "GetJobStatus":         submitterRoles,
+	servicePrefix + "StreamLogs":           submitterRoles,
+	servicePrefix + "ListJobs":             submitterRoles,
+	servicePrefix + "ListReservations":     submitterRoles,
+
+	servicePrefix + "CordonNode":        adminRoles,
+	servicePrefix + "CreateReservation": adminRoles,
+	servicePrefix + "DeleteReservation": adminRoles,
+
+	servicePrefix + "WatchDispatch":    nodeRoles,
+	servicePrefix + "AcknowledgeStart": nodeRoles,
+	servicePrefix + "ReportResult":     nodeRoles,
+
+	servicePrefix + "WorkerStatus":  anyRole,
+	servicePrefix + "ClusterStatus": anyRole,
 }
 
 // authorizeMethod applies role-level restrictions that do not depend on a specific job.
 func authorizeMethod(p *Principal, method string) error {
-	if p.Role == RoleWorker && !methodsForWorkers[method] {
-		return status.Errorf(codes.PermissionDenied, "worker principals may not call %s", method)
+	if slices.Contains(rolesForMethod[method], p.Role) {
+		return nil
 	}
-	return nil
+	return status.Errorf(codes.PermissionDenied, "%s principals may not call %s", p.Role, method)
 }
 
 // UnaryInterceptor authenticates and authorizes unary calls.
 func (a *Authenticator) UnaryInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		if !a.enabled {
-			return handler(ctx, req)
+			return handler(WithPrincipal(ctx, Anonymous), req)
 		}
 		p, err := a.principalFor(ctx, info.FullMethod)
 		if err != nil {
 			return nil, err
 		}
-		return handler(context.WithValue(ctx, principalKey{}, p), req)
+		return handler(WithPrincipal(ctx, p), req)
 	}
 }
 
@@ -169,7 +202,7 @@ func (a *Authenticator) UnaryInterceptor() grpc.UnaryServerInterceptor {
 func (a *Authenticator) StreamInterceptor() grpc.StreamServerInterceptor {
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		if !a.enabled {
-			return handler(srv, ss)
+			return handler(srv, &authenticatedStream{ServerStream: ss, ctx: WithPrincipal(ss.Context(), Anonymous)})
 		}
 		p, err := a.principalFor(ss.Context(), info.FullMethod)
 		if err != nil {
@@ -177,7 +210,7 @@ func (a *Authenticator) StreamInterceptor() grpc.StreamServerInterceptor {
 		}
 		return handler(srv, &authenticatedStream{
 			ServerStream: ss,
-			ctx:          context.WithValue(ss.Context(), principalKey{}, p),
+			ctx:          WithPrincipal(ss.Context(), p),
 		})
 	}
 }
@@ -219,13 +252,10 @@ func (s *authenticatedStream) Context() context.Context { return s.ctx }
 // Admins may act on any job. Everyone else is limited to their own, which is what stops one
 // client from cancelling or reading the logs of another client's work.
 func CanAccessJob(p *Principal, jobOwner string) bool {
-	if p == nil {
-		return true
+	if p == nil || p.Role == "" {
+		return false
 	}
-	if p.Role == RoleAdmin {
-		return true
-	}
-	return p.Name == jobOwner
+	return p.Role == RoleAdmin || p.Name == jobOwner
 }
 
 // ErrJobForbidden is the error returned when a principal may not touch a job. It deliberately
@@ -261,6 +291,20 @@ func (c TokenCredentials) RequireTransportSecurity() bool { return !c.Insecure }
 // the named method. The method is in gRPC form ("/v1.SchedulerService/SubmitJob"), which is
 // what Connect reports too.
 func (a *Authenticator) PrincipalForHeader(header, method string) (*Principal, error) {
+	p, err := a.AuthenticateHeader(header)
+	if err != nil || !a.enabled {
+		return p, err
+	}
+	if err := authorizeMethod(p, method); err != nil {
+		a.reportFailure("forbidden_method")
+		return nil, err
+	}
+	return p, nil
+}
+
+// AuthenticateHeader resolves an Authorization header value without checking any method. It is for
+// HTTP routes that are not RPCs; the caller must decide which roles the route allows.
+func (a *Authenticator) AuthenticateHeader(header string) (*Principal, error) {
 	if !a.enabled {
 		return Anonymous, nil
 	}
@@ -277,10 +321,6 @@ func (a *Authenticator) PrincipalForHeader(header, method string) (*Principal, e
 	if !ok {
 		a.reportFailure("invalid_token")
 		return nil, status.Error(codes.Unauthenticated, "invalid authorization token")
-	}
-	if err := authorizeMethod(p, method); err != nil {
-		a.reportFailure("forbidden_method")
-		return nil, err
 	}
 	return p, nil
 }

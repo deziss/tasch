@@ -66,7 +66,7 @@ func registerWorkspaceRoutes(mux *http.ServeMux, mgr *workspace.Manager, authn *
 
 	withAuth := func(fn func(w http.ResponseWriter, r *http.Request, p *auth.Principal)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			p, err := authn.PrincipalForHeader(r.Header.Get("Authorization"), r.URL.Path)
+			p, err := authn.AuthenticateHeader(r.Header.Get("Authorization"))
 			if err != nil {
 				writeJSONError(w, http.StatusUnauthorized, err.Error())
 				return

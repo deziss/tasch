@@ -271,7 +271,7 @@ func TestReportResultIgnoresAStaleAttempt(t *testing.T) {
 	// would not do here — it is reserved for workers predating the field and is accepted for
 	// compatibility, so a test using it would exercise the wrong branch.
 	first := m.startJob(t, id, "old-node")
-	if _, ok := m.state.RequeueRunning(id, 0); !ok {
+	if _, ok := m.state.RequeueRunning(id, 0, scheduler.AttemptNotStarted, ""); !ok {
 		t.Fatal("could not requeue the job")
 	}
 	second := m.startJob(t, id, "node-1")

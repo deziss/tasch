@@ -199,7 +199,8 @@ func evict(srv *schedulerServer, incoming *scheduler.Job, victims []victim) {
 	for _, v := range victims {
 		// Requeue rather than cancel: the job goes back at its own priority with its retry
 		// budget intact, so preemption delays work instead of destroying it.
-		if _, ok := srv.state.RequeueRunning(v.job.ID, v.job.Attempt); ok {
+		if _, ok := srv.state.RequeueRunning(v.job.ID, v.job.Attempt,
+			scheduler.AttemptPreempted, "made room for "+incoming.ID); ok {
 			evicted = append(evicted, v)
 		}
 	}

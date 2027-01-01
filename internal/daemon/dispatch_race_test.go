@@ -79,7 +79,7 @@ func TestStoppingAnOldAttemptLeavesTheNewOneAlone(t *testing.T) {
 	connectWorkers(t, m, "node-a")
 	id := m.submit(t, adminCtx(), simpleJob())
 	old := m.startJob(t, id, "node-b")
-	m.state.RequeueRunning(id, old.Attempt)
+	m.state.RequeueRunning(id, old.Attempt, scheduler.AttemptNotStarted, "")
 	schedulingTick(m.schedulerServer)
 	m.stopAttempt(old)
 	if free := m.gpuTracker.AvailableCPUs("node-a", 8); free != 4 {

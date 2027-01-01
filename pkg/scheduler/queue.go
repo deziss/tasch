@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -144,6 +145,7 @@ func (j *Job) Copy() *Job {
 		copied.DependsOn = make([]string, len(j.DependsOn))
 		copy(copied.DependsOn, j.DependsOn)
 	}
+	copied.Attempts = slices.Clone(j.Attempts)
 	return &copied
 }
 
@@ -345,7 +347,10 @@ func (gs *GlobalScheduler) RemoveByID(jobID string) *Job {
 }
 
 // Cancel removes a job from the queue if QUEUED, or marks it CANCELLED if RUNNING.
-func (gs *GlobalScheduler) Cancel(jobID string) (*Job, bool) {
+func (gs *GlobalScheduler) Cancel(jobID string) (*Job, bool) { return gs.CancelFor(jobID, "") }
+
+// CancelFor is Cancel with the reason to record on the attempt it ends.
+func (gs *GlobalScheduler) CancelFor(jobID, reason string) (*Job, bool) {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 
@@ -359,9 +364,13 @@ func (gs *GlobalScheduler) Cancel(jobID string) (*Job, bool) {
 	if job.State == StateQueued && job.index >= 0 && job.index < gs.queue.Len() {
 		heap.Remove(&gs.queue, job.index)
 	}
+	now := time.Now()
+	if job.State == StateRunning {
+		job.closeAttempt(AttemptCancelled, reason, now)
+	}
 	job.State = StateCancelled
 	job.NotBefore = time.Time{}
-	job.EndTime = time.Now()
+	job.EndTime = now
 	gs.notifyJobChangeLocked(job)
 	return job.Copy(), true
 }
@@ -383,6 +392,9 @@ func (gs *GlobalScheduler) Requeue(jobID string, incrementRetry bool) (*Job, err
 	}
 	if job.State == StateCancelled {
 		return nil, fmt.Errorf("job %s %w", jobID, ErrJobCancelled)
+	}
+	if job.State == StateRunning {
+		job.closeAttempt(AttemptNotStarted, "", time.Now())
 	}
 	if incrementRetry {
 		job.RetryCount++
@@ -511,6 +523,7 @@ func (gs *GlobalScheduler) AdoptRunning(jobID, workerNode string, attempt int64,
 	} else if job.StartTime.IsZero() {
 		job.StartTime = time.Now()
 	}
+	job.openAttempt()
 	gs.notifyJobChangeLocked(job)
 	return true
 }
@@ -541,6 +554,7 @@ func (gs *GlobalScheduler) MarkRunning(jobID, workerNode string) (attempt int64,
 	job.EndTime = time.Time{}
 	job.Output = ""
 	job.Error = ""
+	job.openAttempt()
 	gs.notifyJobChangeLocked(job)
 	return job.Attempt, true
 }
@@ -571,6 +585,7 @@ func (gs *GlobalScheduler) Retry(jobID string, attempt int64, notBefore time.Tim
 	if !ok || job.State != StateRunning || job.Attempt != attempt {
 		return nil, false
 	}
+	job.closeAttempt(AttemptFailed, errMsg, time.Now())
 	job.State = StateQueued
 	job.RetryCount++
 	job.NotBefore = notBefore
@@ -585,14 +600,16 @@ func (gs *GlobalScheduler) Retry(jobID string, attempt int64, notBefore time.Tim
 }
 
 // RequeueRunningJob transitions a RUNNING job back to QUEUED state and pushes it back onto the heap.
-// It does so only if the given attempt is the one running; 0 stands for any.
-func (gs *GlobalScheduler) RequeueRunningJob(jobID string, attempt int64) (*Job, bool) {
+// It does so only if the given attempt is the one running; 0 stands for any. The outcome and reason
+// are what to record on that attempt.
+func (gs *GlobalScheduler) RequeueRunningJob(jobID string, attempt int64, outcome, reason string) (*Job, bool) {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 	job, ok := gs.jobs[jobID]
 	if !ok || job.State != StateRunning || (attempt != 0 && job.Attempt != attempt) {
 		return nil, false
 	}
+	job.closeAttempt(outcome, reason, time.Now())
 	job.State = StateQueued
 	job.WorkerNode = ""
 	job.StartTime = time.Time{}
@@ -624,13 +641,18 @@ func (gs *GlobalScheduler) FailAttempt(jobID string, attempt int64, errMsg strin
 }
 
 func (gs *GlobalScheduler) completeLocked(job *Job, success bool, output, errMsg string) {
+	outcome := AttemptFailed
 	job.State = StateFailed
 	if success {
+		outcome = AttemptCompleted
 		job.State = StateCompleted
+	} else if errMsg == LostWithWorker || errMsg == LostInRestart {
+		outcome = AttemptLost
 	}
 	job.Output = output
 	job.Error = errMsg
 	job.EndTime = time.Now()
+	job.closeAttempt(outcome, errMsg, job.EndTime)
 	gs.notifyJobChangeLocked(job)
 }
 

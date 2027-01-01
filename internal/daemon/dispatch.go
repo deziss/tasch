@@ -28,7 +28,7 @@ func dispatchJob(srv *schedulerServer, job *scheduler.Job, nodeName string, atte
 		// to a node that can take it.
 		logging.Job(job.ID).Warn("could not dispatch, requeueing", "node", nodeName, "error", err)
 		srv.appendLog(job.ID, "WARN", fmt.Sprintf("Dispatch to %s failed: %v; requeued", nodeName, err))
-		srv.undoDispatch(job.ID, nodeName, attempt)
+		srv.undoDispatch(job.ID, nodeName, attempt, err.Error())
 		return
 	}
 
@@ -85,10 +85,13 @@ func (s *schedulerServer) sendJob(job *scheduler.Job, nodeName string, attempt i
 	return nil
 }
 
+// dispatchNotSaved is why an attempt did not start when it could not be written to disk.
+const dispatchNotSaved = "the master could not save the dispatch"
+
 // undoDispatch puts back a job that was not sent, and reports whether it is queued again. It is not
-// if it was cancelled or given up in the meantime.
-func (s *schedulerServer) undoDispatch(jobID, nodeName string, attempt int64) bool {
-	_, ok := s.state.RequeueRunning(jobID, attempt)
+// if it was cancelled or given up in the meantime. The reason is recorded on the attempt.
+func (s *schedulerServer) undoDispatch(jobID, nodeName string, attempt int64, reason string) bool {
+	_, ok := s.state.RequeueRunning(jobID, attempt, scheduler.AttemptNotStarted, reason)
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	s.releaseLocked(&scheduler.Job{ID: jobID, WorkerNode: nodeName, Attempt: attempt})

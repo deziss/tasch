@@ -264,7 +264,7 @@ type replay struct {
 	fsm   *FSM
 	began time.Time
 
-	starts, ends map[string]stamp     // corrections, by job ID
+	starts, ends map[string]stamp     // corrections, by job ID or attemptKey
 	finished     map[string]time.Time // finished jobs in memory and when they ended
 	expired      map[string]bool      // pruned by the cluster, still in the queue object
 	pruned       []*scheduler.Job     // pruned by the cluster, removed from the queue object
@@ -424,6 +424,11 @@ func (r *replay) observe(id string, at time.Time) {
 	}
 	r.correct(r.starts, id, job.StartTime, at)
 	r.correct(r.ends, id, job.EndTime, at)
+	for _, a := range job.Attempts {
+		key := attemptKey(id, a.Number)
+		r.correct(r.starts, key, a.StartTime, at)
+		r.correct(r.ends, key, a.EndTime, at)
+	}
 	r.fix(job)
 	if scheduler.IsTerminal(job.State) {
 		r.finished[id] = job.EndTime
@@ -454,7 +459,20 @@ func (r *replay) fix(job *scheduler.Job) {
 	if s, ok := r.ends[job.ID]; ok {
 		job.EndTime = s.actual
 	}
+	for i := range job.Attempts {
+		a := &job.Attempts[i]
+		key := attemptKey(job.ID, a.Number)
+		if s, ok := r.starts[key]; ok {
+			a.StartTime = s.actual
+		}
+		if s, ok := r.ends[key]; ok {
+			a.EndTime = s.actual
+		}
+	}
 }
+
+// attemptKey is the key of an attempt's times among those of the jobs.
+func attemptKey(id string, number int64) string { return fmt.Sprintf("%s/%d", id, number) }
 
 // prune does what FSM's prune_terminal did when the entry was new.
 //

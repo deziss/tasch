@@ -147,7 +147,7 @@ func TestAClaimForAnOldAttemptIsRefused(t *testing.T) {
 	sent := connectWorkers(t, m, "node-a")
 	id := m.submit(t, adminCtx(), &pb.SubmitJobRequest{CelRequirement: "true", Command: "x"})
 	first := m.startJob(t, id, "node-a")
-	m.state.RequeueRunning(id, 0)
+	m.state.RequeueRunning(id, 0, scheduler.AttemptNotStarted, "")
 	m.startJob(t, id, "node-b")
 
 	claims := []*pb.RunningJob{{JobId: id, Attempt: first.Attempt}}
@@ -179,7 +179,7 @@ func TestALostWorkerOnlyFailsWhatItWasRunning(t *testing.T) {
 
 	first, _ := m.queue.GetJob(ids[0])
 	m.report(t, first, false, "exit status 1") // now waiting for its retry
-	m.state.RequeueRunning(ids[1], 0)
+	m.state.RequeueRunning(ids[1], 0, scheduler.AttemptNotStarted, "")
 	m.startJob(t, ids[1], "node-b") // now running elsewhere
 
 	m.failLostJobs(lost)

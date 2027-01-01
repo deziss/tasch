@@ -145,9 +145,9 @@ func (s *schedulerServer) finishedLongAgo(jobID string) *scheduler.Job {
 	return job
 }
 
-// cancelOrLog is Cancel for the scheduler's own decisions, where nobody waits for an answer.
-func (s *schedulerServer) cancelOrLog(jobID string) (*scheduler.Job, bool) {
-	job, ok, err := s.state.Cancel(jobID)
+// cancelOrLog is CancelFor for the scheduler's own decisions, where nobody waits for an answer.
+func (s *schedulerServer) cancelOrLog(jobID, reason string) (*scheduler.Job, bool) {
+	job, ok, err := s.state.CancelFor(jobID, reason)
 	if err != nil {
 		logging.Job(jobID).Error("could not cancel", "error", err)
 	}

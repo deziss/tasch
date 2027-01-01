@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -430,12 +431,16 @@ func TestMCPMountedOnTheHTTPAPIListener(t *testing.T) {
 
 func startHTTPAPIOnFreePort(t *testing.T, srv *schedulerServer, cfg *config.Config, authn *auth.Authenticator) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// Below the range the OS gives to outgoing connections, or one of those could take the port before
+	// the API does.
+	var addr string
+	for {
+		addr = fmt.Sprintf("127.0.0.1:%d", 15000+rand.IntN(17000))
+		if ln, err := net.Listen("tcp", addr); err == nil {
+			_ = ln.Close()
+			break
+		}
 	}
-	addr := ln.Addr().String()
-	ln.Close()
 	cfg.API.Bind = addr
 	s := startHTTPAPI(srv, cfg, authn, nil)
 	t.Cleanup(func() { _ = s.Close() })

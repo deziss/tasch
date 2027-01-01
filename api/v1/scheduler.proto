@@ -199,6 +199,10 @@ message SubmitDistributedJobRequest {
   int32 walltime_seconds = 7;
   int32 master_port = 8;               // DDP coordination port (default: 29500)
   map<string, string> env_vars = 9;    // Additional env vars for all ranks
+
+  // Same meaning as on SubmitJobRequest: optional, and resolved to the defaults when empty.
+  string partition = 10;
+  string account = 11;
 }
 
 message SubmitDistributedJobResponse {

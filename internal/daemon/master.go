@@ -674,58 +674,24 @@ func someNodeReportsAll(ads []string, attrs []string) bool {
 }
 
 func (s *schedulerServer) SubmitJob(ctx context.Context, req *pb.SubmitJobRequest) (*pb.SubmitJobResponse, error) {
-	if s.draining.Load() {
-		return nil, status.Error(codes.Unavailable, "master is draining, not accepting new jobs")
+	var array *arraySpec
+	jobs := 1
+	if req.Array != "" {
+		var err error
+		if array, err = parseArraySpec(req.Array); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid array: %v", err)
+		}
+		jobs = len(array.Indices)
 	}
-
-	// Validate the requirement now. An expression that fails to compile used to be accepted,
-	// then silently failed to match anything on every scheduling cycle forever — the job sat
-	// QUEUED with no error, no log line, and no way for the submitter to find out why.
-	if err := s.eval.Validate(req.CelRequirement); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid cel_requirement: %v", err)
-	}
-	// Compiling is not the same as being satisfiable: `ad.os == "freebsd"` compiles and matches
-	// nothing, which in a mixed-OS cluster is a mistake worth reporting at submit time.
-	if err := s.checkSatisfiable(req.CelRequirement); err != nil {
+	adm, err := s.admit(ctx, submission{
+		requirement: req.CelRequirement, user: req.User,
+		account: req.Account, partition: req.Partition,
+		priority: req.Priority, walltime: req.WalltimeSeconds,
+		gpus: req.GpusRequired, cpus: req.CpusRequired, memoryMB: req.MemoryRequiredMb,
+		jobs: jobs,
+	})
+	if err != nil {
 		return nil, err
-	}
-
-	jobID := newJobID()
-	priority := int(req.Priority)
-	if priority == 0 {
-		priority = 10
-	}
-	// Identity comes from the authenticated principal, never from the request. The --user flag
-	// was unverified, so a client could evade its fairshare penalty by inventing a new name on
-	// every submit, inflate another user's usage, or blow up Prometheus label cardinality with
-	// unbounded values. When auth is disabled the principal is anonymous and the flag is still
-	// honoured, preserving the previous behaviour.
-	user := principalUser(ctx, req.User)
-	penalty := s.fairshare.CalculatePenalty(user)
-	effectivePriority := priority + penalty
-
-	// Resolve which pool this job belongs to and which account pays for it, before anything
-	// else looks at the job. Both are settled once, at submit: a job must not change partition
-	// or account while it waits because someone edited the configuration underneath it.
-	account, err := s.policy.ResolveAccount(user, req.Account)
-	if err != nil {
-		return nil, policyError(err)
-	}
-	partition, err := s.policy.ResolvePartition(req.Partition, user, account)
-	if err != nil {
-		return nil, policyError(err)
-	}
-	walltime, effectivePriority, err := policy.ApplyPartitionDefaults(
-		partition, int(req.WalltimeSeconds), effectivePriority)
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	if err := s.policy.AdmitQueued(account, s.policy.AccountUsage(s.queue.QueuedJobs())); err != nil {
-		return nil, status.Error(codes.ResourceExhausted, err.Error())
-	}
-	partitionName := ""
-	if partition != nil {
-		partitionName = partition.Name
 	}
 
 	// Every dependency must already exist. Catching a typo here rather than leaving the job
@@ -743,38 +709,33 @@ func (s *schedulerServer) SubmitJob(ctx context.Context, req *pb.SubmitJobReques
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	cpus, mem := resourceRequest(req.CelRequirement, int(req.CpusRequired), int(req.MemoryRequiredMb))
 	newJob := func(id string) *scheduler.Job {
 		return &scheduler.Job{
 			ID: id, Requirement: req.CelRequirement, Command: req.Command,
-			SubmitTime: time.Now(), Priority: effectivePriority, User: user,
-			WalltimeSeconds: walltime, GPUsRequired: int(req.GpusRequired),
-			CPUsRequired: cpus, MemoryRequiredMB: mem, BasePriority: priority,
+			SubmitTime: time.Now(), Priority: adm.effectivePriority, User: adm.user,
+			WalltimeSeconds: adm.walltime, GPUsRequired: int(req.GpusRequired),
+			CPUsRequired: adm.cpus, MemoryRequiredMB: adm.memoryMB, BasePriority: adm.basePriority,
 			EnvVars: req.EnvVars, MaxRetries: s.cfg.MaxRetries,
 			DependsOn: req.DependsOn, DependencyMode: mode,
-			Partition: partitionName, Account: account,
+			Partition: adm.partition, Account: adm.account,
 		}
 	}
 
-	if req.Array != "" {
-		return s.submitArray(req, newJob, user, effectivePriority)
+	if array != nil {
+		return s.submitArray(req, array, newJob, adm)
 	}
 
-	job := newJob(jobID)
-	if err := s.state.Enqueue(job); err != nil {
-		var notLeader ha.ErrNotLeader
-		if errors.As(err, &notLeader) {
-			return nil, leaderRedirect(s, err)
-		}
-		return nil, status.Errorf(codes.ResourceExhausted, "queue full: %v", err)
+	jobID := newJobID()
+	if err := s.state.Enqueue(newJob(jobID)); err != nil {
+		return nil, s.enqueueError("job", err)
 	}
 
-	jobsSubmittedTotal.WithLabelValues(user).Inc()
-	s.appendLog(jobID, "INFO", fmt.Sprintf("Job queued | Priority: %d | GPUs: %d | Retries: %d | Expr: '%s'", effectivePriority, req.GpusRequired, s.cfg.MaxRetries, req.CelRequirement))
+	jobsSubmittedTotal.WithLabelValues(adm.user).Inc()
+	s.appendLog(jobID, "INFO", fmt.Sprintf("Job queued | Priority: %d | GPUs: %d | Retries: %d | Expr: '%s'", adm.effectivePriority, req.GpusRequired, s.cfg.MaxRetries, req.CelRequirement))
 	if len(req.DependsOn) > 0 {
 		s.appendLog(jobID, "INFO", fmt.Sprintf("Waiting on %s (%s)", strings.Join(req.DependsOn, ", "), mode))
 	}
-	logging.Job(jobID).Info("queued", "user", user, "priority", effectivePriority, "gpus", req.GpusRequired)
+	logging.Job(jobID).Info("queued", "user", adm.user, "priority", adm.effectivePriority, "gpus", req.GpusRequired)
 	return &pb.SubmitJobResponse{JobId: jobID, Status: "QUEUED", JobIds: []string{jobID}}, nil
 }
 
@@ -806,13 +767,8 @@ func normalizeDependencyMode(mode string) (string, error) {
 // The enqueue is one operation on purpose. Half an array is worse than none: the user cannot
 // ask for "the rest" without first working out which rest, while the tasks that did land are
 // already occupying the cluster.
-func (s *schedulerServer) submitArray(req *pb.SubmitJobRequest, newJob func(string) *scheduler.Job,
-	user string, effectivePriority int) (*pb.SubmitJobResponse, error) {
-
-	spec, err := parseArraySpec(req.Array)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid array: %v", err)
-	}
+func (s *schedulerServer) submitArray(req *pb.SubmitJobRequest, spec *arraySpec,
+	newJob func(string) *scheduler.Job, adm *admitted) (*pb.SubmitJobResponse, error) {
 
 	arrayID := newJobID()
 	jobs := make([]*scheduler.Job, 0, len(spec.Indices))
@@ -830,20 +786,16 @@ func (s *schedulerServer) submitArray(req *pb.SubmitJobRequest, newJob func(stri
 	}
 
 	if err := s.state.EnqueueBatch(jobs); err != nil {
-		var notLeader ha.ErrNotLeader
-		if errors.As(err, &notLeader) {
-			return nil, leaderRedirect(s, err)
-		}
-		return nil, status.Errorf(codes.ResourceExhausted, "cannot queue array: %v", err)
+		return nil, s.enqueueError("array", err)
 	}
 
-	jobsSubmittedTotal.WithLabelValues(user).Add(float64(len(jobs)))
+	jobsSubmittedTotal.WithLabelValues(adm.user).Add(float64(len(jobs)))
 	for _, job := range jobs {
 		s.appendLog(job.ID, "INFO", fmt.Sprintf("Array %s task %d queued | Priority: %d",
-			arrayID, job.ArrayIndex, effectivePriority))
+			arrayID, job.ArrayIndex, adm.effectivePriority))
 	}
 	slog.Info("array queued", "array_id", arrayID, "tasks", len(jobs),
-		"max_concurrent", spec.MaxConcurrent, "user", user)
+		"max_concurrent", spec.MaxConcurrent, "user", adm.user)
 
 	return &pb.SubmitJobResponse{
 		JobId: ids[0], Status: "QUEUED", JobIds: ids, ArrayId: arrayID,
@@ -864,54 +816,38 @@ func arrayTaskEnv(base map[string]string, arrayID string, index, count int) map[
 }
 
 func (s *schedulerServer) SubmitDistributedJob(ctx context.Context, req *pb.SubmitDistributedJobRequest) (*pb.SubmitDistributedJobResponse, error) {
-	if s.draining.Load() {
-		return nil, status.Error(codes.Unavailable, "master is draining")
-	}
-
-	if err := s.eval.Validate(req.CelRequirement); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid cel_requirement: %v", err)
-	}
-	if err := s.checkSatisfiable(req.CelRequirement); err != nil {
-		return nil, err
-	}
 	// A group of zero ranks registers a gang that can never be satisfied and never fails: it
 	// occupies a slot in the pending-group list for the whole gang timeout and reports nothing.
-	if req.NumNodes < 1 {
+	if req.NumNodes < 1 || req.NumNodes > maxGroupNodes {
 		return nil, status.Errorf(codes.InvalidArgument,
-			"num_nodes must be at least 1 (got %d)", req.NumNodes)
+			"num_nodes must be between 1 and %d (got %d)", maxGroupNodes, req.NumNodes)
 	}
-	if req.GpusPerNode < 0 {
+	if req.MasterPort < 0 || req.MasterPort > 65535 {
 		return nil, status.Errorf(codes.InvalidArgument,
-			"gpus_per_node cannot be negative (got %d)", req.GpusPerNode)
+			"master_port must be between 0 and 65535 (got %d)", req.MasterPort)
 	}
-
-	groupID := "dj-" + newJobID()
 	masterPort := int(req.MasterPort)
 	if masterPort == 0 {
 		masterPort = 29500
 	}
-	priority := int(req.Priority)
-	if priority == 0 {
-		priority = 10
-	}
-	user := principalUser(ctx, req.User)
-	// Distributed jobs bypassed fairshare entirely: the penalty was applied only on the single
-	// job path, so a penalised user could submit through this RPC and get full priority.
-	penalty := s.fairshare.CalculatePenalty(user)
-	priority += penalty
-	numNodes := int(req.NumNodes)
-	if numNodes < 1 {
-		numNodes = 1
-	}
-	if numNodes > maxGroupNodes {
-		return nil, status.Errorf(codes.InvalidArgument, "num_nodes %d exceeds the maximum of %d", numNodes, maxGroupNodes)
-	}
-	gpusPerNode := int(req.GpusPerNode)
+	numNodes, gpusPerNode := int(req.NumNodes), int(req.GpusPerNode)
 
-	var jobIDs []string
+	adm, err := s.admit(ctx, submission{
+		requirement: req.CelRequirement, user: req.User,
+		account: req.Account, partition: req.Partition,
+		priority: req.Priority, walltime: req.WalltimeSeconds,
+		gpus: req.GpusPerNode, jobs: numNodes,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	groupID := "dj-" + newJobID()
+	now := time.Now()
+	jobs := make([]*scheduler.Job, 0, numNodes)
+	jobIDs := make([]string, 0, numNodes)
 	for rank := 0; rank < numNodes; rank++ {
-		jobID := fmt.Sprintf("%s-r%d", groupID, rank)
-		envVars := make(map[string]string)
+		envVars := make(map[string]string, len(req.EnvVars)+5)
 		for k, v := range req.EnvVars {
 			envVars[k] = v
 		}
@@ -921,34 +857,40 @@ func (s *schedulerServer) SubmitDistributedJob(ctx context.Context, req *pb.Subm
 		envVars["LOCAL_RANK"] = "0"
 		envVars["NPROC_PER_NODE"] = strconv.Itoa(gpusPerNode)
 
-		cpus, mem := resourceRequest(req.CelRequirement, 0, 0)
 		job := &scheduler.Job{
-			ID: jobID, GroupID: groupID, Requirement: req.CelRequirement,
-			Command: req.Command, SubmitTime: time.Now(), Priority: priority,
-			User: user, WalltimeSeconds: int(req.WalltimeSeconds),
-			GPUsRequired: gpusPerNode, CPUsRequired: cpus, MemoryRequiredMB: mem,
-			BasePriority: priority - penalty,
-			EnvVars:      envVars, MaxRetries: 0, // No retry for distributed
+			ID: fmt.Sprintf("%s-r%d", groupID, rank), GroupID: groupID,
+			Requirement: req.CelRequirement, Command: req.Command, SubmitTime: now,
+			Priority: adm.effectivePriority, BasePriority: adm.basePriority,
+			User: adm.user, Account: adm.account, Partition: adm.partition,
+			WalltimeSeconds: adm.walltime, GPUsRequired: gpusPerNode,
+			CPUsRequired: adm.cpus, MemoryRequiredMB: adm.memoryMB,
+			EnvVars: envVars, MaxRetries: 0, // No retry for distributed
 		}
-		if err := s.state.Enqueue(job); err != nil {
-			return nil, status.Errorf(codes.ResourceExhausted, "queue full: %v", err)
-		}
-		jobIDs = append(jobIDs, jobID)
-		s.appendLog(jobID, "INFO", fmt.Sprintf("Distributed job rank %d/%d queued in group %s", rank, numNodes, groupID))
+		jobs = append(jobs, job)
+		jobIDs = append(jobIDs, job.ID)
 	}
 
+	// All ranks or none: a partial gang can never start, and its ranks would sit in the queue.
+	if err := s.state.EnqueueBatch(jobs); err != nil {
+		return nil, s.enqueueError("distributed job", err)
+	}
 	if err := s.state.RegisterGroup(&scheduler.JobGroup{
 		GroupID: groupID, JobIDs: jobIDs, NumNodes: numNodes,
 		GPUsPerNode: gpusPerNode, MasterPort: masterPort, State: "PENDING",
-		CreatedAt: time.Now(),
+		CreatedAt: now,
 	}); err != nil {
-		// The ranks are queued but their group is not. Without the group nothing co-schedules
-		// them, so report the failure rather than leaving orphaned ranks behind.
+		// Without the group nothing co-schedules the ranks, so take them back out.
+		for _, id := range jobIDs {
+			s.state.Cancel(id)
+		}
 		return nil, leaderRedirect(s, err)
 	}
-	jobsSubmittedTotal.WithLabelValues(user).Add(float64(numNodes))
+	for rank, id := range jobIDs {
+		s.appendLog(id, "INFO", fmt.Sprintf("Distributed job rank %d/%d queued in group %s", rank, numNodes, groupID))
+	}
+	jobsSubmittedTotal.WithLabelValues(adm.user).Add(float64(numNodes))
 	slog.Info("distributed job queued",
-		"group_id", groupID, "nodes", numNodes, "gpus_per_node", gpusPerNode, "user", user)
+		"group_id", groupID, "nodes", numNodes, "gpus_per_node", gpusPerNode, "user", adm.user)
 	return &pb.SubmitDistributedJobResponse{GroupId: groupID, JobIds: jobIDs, Status: "QUEUED"}, nil
 }
 
@@ -1899,7 +1841,7 @@ func dispatchGangGroups(srv *schedulerServer) {
 				"group_id", group.GroupID, "num_nodes", group.NumNodes, "timeout", gangTimeout)
 			for _, jid := range group.JobIDs {
 				srv.state.Cancel(jid)
-				srv.appendLog(jid, "ERROR", fmt.Sprintf("Gang group timed out waiting for %d nodes", group.NumNodes))
+				srv.appendLog(jid, "ERROR", fmt.Sprintf("Gang group timed out waiting for %d free nodes within its account's quota", group.NumNodes))
 			}
 			if err := srv.state.SetGroupState(group.GroupID, "FAILED"); err != nil {
 				slog.Error("could not replicate group state change", "error", err)
@@ -2086,6 +2028,14 @@ func tryDispatchGroup(srv *schedulerServer, group *scheduler.JobGroup) {
 		return
 	}
 
+	// The ranks start together, so their quota is checked together: each may fit alone when the
+	// gang does not.
+	adm := newAdmission(srv)
+	if ok, reason := srv.policy.AdmitGroup(queuedJobs, adm.accounts, adm.partitions); !ok {
+		slog.Debug("gang group held", "group_id", group.GroupID, "reason", reason)
+		return
+	}
+
 	members := srv.clusterMembers()
 	var matchedMembers []*memberlist.Node
 	usedNodes := make(map[string]bool)
@@ -2094,7 +2044,7 @@ func tryDispatchGroup(srv *schedulerServer, group *scheduler.JobGroup) {
 		matched := false
 		for _, member := range members {
 			name := canonicalNode(member.Name)
-			if usedNodes[name] || len(member.Meta) == 0 || srv.cb.IsBlocked(name) {
+			if usedNodes[name] || len(member.Meta) == 0 || srv.cb.IsBlocked(name) || srv.cordons.IsCordoned(name) {
 				continue
 			}
 			if !canDispatchResources(srv, member, job) {
@@ -2803,10 +2753,7 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 			"arbitrary commands on every worker; set auth.enabled in the config",
 			"grpc_port", cfg.Ports.GRPC)
 	}
-	serverOpts := []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(authenticator.UnaryInterceptor()),
-		grpc.ChainStreamInterceptor(authenticator.StreamInterceptor()),
-	}
+	var serverOpts []grpc.ServerOption
 
 	var grpcServer *grpc.Server
 	if cfg.TLS.Enabled {
@@ -2865,9 +2812,9 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 			slog.Info("mutual TLS enabled: client certificates required and verified", "ca_file", cfg.TLS.CAFile)
 		}
 		serverOpts = append(serverOpts, grpc.Creds(creds))
-		grpcServer = grpc.NewServer(serverOpts...)
+		grpcServer = newGRPCServer(authenticator, serverOpts...)
 	} else {
-		grpcServer = grpc.NewServer(serverOpts...)
+		grpcServer = newGRPCServer(authenticator, serverOpts...)
 	}
 	pb.RegisterSchedulerServiceServer(grpcServer, srv)
 

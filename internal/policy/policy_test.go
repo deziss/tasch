@@ -225,10 +225,10 @@ func TestQueuedQuotaIsCheckedAtSubmit(t *testing.T) {
 		job("q1", "ml-team", "cpu", 0),
 		job("q2", "ml-team", "cpu", 0),
 	})
-	if err := p.AdmitQueued("ml-team", queued); err == nil {
+	if err := p.AdmitQueued("ml-team", queued, 1); err == nil {
 		t.Fatal("ml-team is at its queued limit of 2 and should not accept a third")
 	}
-	if err := p.AdmitQueued("vision-team", queued); err != nil {
+	if err := p.AdmitQueued("vision-team", queued, 1); err != nil {
 		t.Fatalf("vision-team has no queued limit and should be admitted: %v", err)
 	}
 }

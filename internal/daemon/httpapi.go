@@ -47,6 +47,7 @@ func startHTTPAPI(srv *schedulerServer, cfg *config.Config, authn *auth.Authenti
 	if cfg.API.Enabled {
 		path, handler := v1connect.NewSchedulerServiceHandler(
 			&connectAPI{srv: srv},
+			connect.WithRecover(recoverConnect),
 			connect.WithInterceptors(connectAuthInterceptor{authn: authn}),
 		)
 		mux.Handle(path, handler)

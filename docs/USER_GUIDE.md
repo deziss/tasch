@@ -140,6 +140,8 @@ tasch jobs train <command> [flags]
 | `--gpus-per-node` | 1 | GPUs per node |
 | `--requirement` | `ad.gpu_count >= 1` | CEL expression |
 | `--master-port` | 29500 | DDP coordination port |
+| `--partition` | | Node pool to run in; the default partition if unset |
+| `--account` | | Account to charge; your first account if unset |
 | `--priority` | 0 | Job priority |
 | `--user` | | Username |
 | `--walltime` | 0 | Max seconds |

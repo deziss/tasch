@@ -182,6 +182,7 @@ scripts written before the placement flags use.`,
 	var trainEnvVars []string
 	var trainOS, trainArch, trainPlatform string
 
+	var trainPartition, trainAccount string
 	trainCmd := &cobra.Command{
 		Use:   "train [command]",
 		Short: "Submit a distributed training job across multiple nodes",
@@ -210,6 +211,8 @@ rank: a job that placed rank 0 on Linux and rank 1 on Windows would never connec
 				User:            trainUser,
 				WalltimeSeconds: trainWalltime,
 				MasterPort:      trainMasterPort,
+				Partition:       trainPartition,
+				Account:         trainAccount,
 				EnvVars:         parseEnvFlags(trainEnvVars),
 			})
 			if err != nil {
@@ -237,6 +240,8 @@ rank: a job that placed rank 0 on Linux and rank 1 on Windows would never connec
 	trainCmd.Flags().Int32VarP(&trainWalltime, "walltime", "w", 0, "Max execution time in seconds")
 	trainCmd.Flags().Int32Var(&trainMasterPort, "master-port", 29500, "DDP coordination port")
 	trainCmd.Flags().StringSliceVarP(&trainEnvVars, "env", "e", nil, "Environment variables (KEY=VALUE)")
+	trainCmd.Flags().StringVar(&trainPartition, "partition", "", "Node pool to run in (default: the cluster's default partition)")
+	trainCmd.Flags().StringVar(&trainAccount, "account", "", "Account to charge (default: your first account)")
 	trainCmd.Flags().StringVar(&trainOS, "os", "", "Run every rank on this OS: linux, windows, darwin")
 	trainCmd.Flags().StringVar(&trainArch, "arch", "", "Run every rank on this CPU architecture: amd64, arm64")
 	trainCmd.Flags().StringVar(&trainPlatform, "platform", "",

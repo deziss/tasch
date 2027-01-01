@@ -915,8 +915,11 @@ type SubmitDistributedJobRequest struct {
 	WalltimeSeconds int32                  `protobuf:"varint,7,opt,name=walltime_seconds,json=walltimeSeconds,proto3" json:"walltime_seconds,omitempty"`
 	MasterPort      int32                  `protobuf:"varint,8,opt,name=master_port,json=masterPort,proto3" json:"master_port,omitempty"`                                                                 // DDP coordination port (default: 29500)
 	EnvVars         map[string]string      `protobuf:"bytes,9,rep,name=env_vars,json=envVars,proto3" json:"env_vars,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // Additional env vars for all ranks
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Same meaning as on SubmitJobRequest: optional, and resolved to the defaults when empty.
+	Partition     string `protobuf:"bytes,10,opt,name=partition,proto3" json:"partition,omitempty"`
+	Account       string `protobuf:"bytes,11,opt,name=account,proto3" json:"account,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SubmitDistributedJobRequest) Reset() {
@@ -1010,6 +1013,20 @@ func (x *SubmitDistributedJobRequest) GetEnvVars() map[string]string {
 		return x.EnvVars
 	}
 	return nil
+}
+
+func (x *SubmitDistributedJobRequest) GetPartition() string {
+	if x != nil {
+		return x.Partition
+	}
+	return ""
+}
+
+func (x *SubmitDistributedJobRequest) GetAccount() string {
+	if x != nil {
+		return x.Account
+	}
+	return ""
 }
 
 type SubmitDistributedJobResponse struct {
@@ -2638,7 +2655,7 @@ const file_scheduler_proto_rawDesc = "" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12\x17\n" +
 	"\ajob_ids\x18\x03 \x03(\tR\x06jobIds\x12\x19\n" +
-	"\barray_id\x18\x04 \x01(\tR\aarrayId\"\xa2\x03\n" +
+	"\barray_id\x18\x04 \x01(\tR\aarrayId\"\xda\x03\n" +
 	"\x1bSubmitDistributedJobRequest\x12'\n" +
 	"\x0fcel_requirement\x18\x01 \x01(\tR\x0ecelRequirement\x12\x18\n" +
 	"\acommand\x18\x02 \x01(\tR\acommand\x12\x1b\n" +
@@ -2649,7 +2666,10 @@ const file_scheduler_proto_rawDesc = "" +
 	"\x10walltime_seconds\x18\a \x01(\x05R\x0fwalltimeSeconds\x12\x1f\n" +
 	"\vmaster_port\x18\b \x01(\x05R\n" +
 	"masterPort\x12G\n" +
-	"\benv_vars\x18\t \x03(\v2,.v1.SubmitDistributedJobRequest.EnvVarsEntryR\aenvVars\x1a:\n" +
+	"\benv_vars\x18\t \x03(\v2,.v1.SubmitDistributedJobRequest.EnvVarsEntryR\aenvVars\x12\x1c\n" +
+	"\tpartition\x18\n" +
+	" \x01(\tR\tpartition\x12\x18\n" +
+	"\aaccount\x18\v \x01(\tR\aaccount\x1a:\n" +
 	"\fEnvVarsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"j\n" +

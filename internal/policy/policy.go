@@ -13,6 +13,7 @@ package policy
 
 import (
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
@@ -258,22 +259,41 @@ func ApplyPartitionDefaults(part *config.PartitionConfig, walltime, priority int
 	return walltime, priority + part.PriorityBoost, nil
 }
 
-// AdmitQueued reports whether an account may add another queued job.
+// AdmitQueued reports whether an account may add this many queued jobs.
 //
 // Checked at submit so a runaway loop is refused at the door, rather than after it has filled
 // the queue for everybody else.
-func (p *Policy) AdmitQueued(account string, queuedByAccount map[string]Usage) error {
+func (p *Policy) AdmitQueued(account string, queuedByAccount map[string]Usage, adding int) error {
 	for _, name := range p.ancestry(account) {
 		acct := p.accounts[name]
 		if acct == nil || acct.MaxQueuedJobs == 0 {
 			continue
 		}
-		if queuedByAccount[name].Jobs >= acct.MaxQueuedJobs {
-			return fmt.Errorf("account %q already has %d queued jobs, its limit",
-				name, acct.MaxQueuedJobs)
+		if have := queuedByAccount[name].Jobs; have+adding > acct.MaxQueuedJobs {
+			return fmt.Errorf("account %q has %d queued jobs and may hold %d, so %d more cannot be added",
+				name, have, acct.MaxQueuedJobs, adding)
 		}
 	}
 	return nil
+}
+
+// AdmitGroup is AdmitDispatch for jobs that must all start at once.
+func (p *Policy) AdmitGroup(jobs []*scheduler.Job, running map[string]Usage,
+	partitionRunning map[string]int) (bool, string) {
+
+	running, partitionRunning = maps.Clone(running), maps.Clone(partitionRunning)
+	for _, job := range jobs {
+		if ok, reason := p.AdmitDispatch(job, running, partitionRunning); !ok {
+			return false, reason
+		}
+		for name, used := range p.AccountUsage([]*scheduler.Job{job}) {
+			running[name] = running[name].plus(used)
+		}
+		for name, n := range PartitionUsage([]*scheduler.Job{job}) {
+			partitionRunning[name] += n
+		}
+	}
+	return true, ""
 }
 
 // AdmitDispatch reports whether a job may start now, given what is already running.

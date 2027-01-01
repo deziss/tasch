@@ -49,7 +49,10 @@ CPU cores and memory requirements are **parsed from the CEL expression** at subm
 | `num_nodes` | int32 | Node count |
 | `gpus_per_node` | int32 | GPUs per node |
 | `master_port` | int32 | DDP port (default: 29500) |
-| `priority`, `user`, `walltime_seconds`, `env_vars` | | Same as SubmitJob |
+| `priority`, `user`, `walltime_seconds`, `env_vars`, `partition`, `account` | | Same as SubmitJob |
+
+Every rank counts against the account's queued limit, and the gang starts only when all ranks fit
+its running quota together.
 
 Auto-injected env vars at dispatch: `RANK`, `WORLD_SIZE`, `MASTER_ADDR`, `MASTER_PORT`, `LOCAL_RANK`, `NPROC_PER_NODE`.
 

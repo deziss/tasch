@@ -85,6 +85,9 @@ type schedulerServer struct {
 	// Nodes an operator has taken out of scheduling rotation.
 	cordons *ha.Cordons
 
+	// known remembers the worker nodes, so that one that is down can still be shown.
+	known knownNodes
+
 	// listMu is held from copying the cordons or reservations until they are saved, so that an
 	// older copy never replaces a newer one.
 	listMu sync.Mutex
@@ -478,30 +481,33 @@ func (s *schedulerServer) appendLog(jobID, level, msg string) {
 // --- gRPC Handlers ---
 
 func (s *schedulerServer) WorkerStatus(ctx context.Context, req *pb.WorkerStatusRequest) (*pb.WorkerStatusResponse, error) {
-	members := s.clusterMembers()
-	nodes := make(map[string]string)
-	states := make(map[string]*pb.NodeSchedulingState)
-	usage := s.gpuTracker.UsageByNode()
-
-	for _, member := range members {
-		if len(member.Meta) == 0 {
-			continue
-		}
-		// Canonical at the boundary. A worker built from an older binary, or from a config
-		// written before names were normalised, still advertises its raw hostname — which on
-		// Windows is upper case. Reporting that spelling to `tasch nodes` while cordons and the
-		// resource tracker are keyed by the canonical one makes the list and the truth disagree.
-		name := canonicalNode(member.Name)
-		nodes[name] = string(member.Meta)
+	// Named canonically, like everything else that is kept per node. A worker built from an older
+	// binary still advertises its raw hostname, which on Windows is upper case.
+	up, down := s.allNodes()
+	nodes := make(map[string]string, len(up)+len(down))
+	states := make(map[string]*pb.NodeSchedulingState, len(up)+len(down))
+	usage := s.gpuTracker.usage()
+	add := func(name, details string) *pb.NodeSchedulingState {
+		nodes[name] = details
 		// Report why a node is or is not taking work, so an idle cluster with a full queue is
 		// diagnosable without reading the master's logs.
 		states[name] = &pb.NodeSchedulingState{
-			Cordoned:      s.cordons.IsCordoned(name),
-			CordonReason:  s.cordons.Reason(name),
-			CircuitBroken: s.cb.IsBlocked(name),
-			RunningJobs:   int32(len(s.queue.RunningJobsOnNode(name))),
-			GpusAllocated: int32(usage[name]),
+			Cordoned:          s.cordons.IsCordoned(name),
+			CordonReason:      s.cordons.Reason(name),
+			CircuitBroken:     s.cb.IsBlocked(name),
+			RunningJobs:       int32(len(s.queue.RunningJobsOnNode(name))),
+			GpusAllocated:     int32(usage[name].gpus),
+			CpusAllocated:     int32(usage[name].cpus),
+			MemoryAllocatedMb: int32(usage[name].memMB),
 		}
+		return states[name]
+	}
+	for name, member := range up {
+		add(name, string(member.Meta))
+	}
+	for name, node := range down {
+		state := add(name, node.Details)
+		state.Down, state.LastSeen = true, node.LastSeen.Unix()
 	}
 	return &pb.WorkerStatusResponse{WorkerNodes: nodes, NodeState: states}, nil
 }
@@ -2661,11 +2667,17 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 	// runs then is left from an earlier master, and reapUnclaimedJobs takes care of it.
 	var started atomic.Pointer[schedulerServer]
 	hooks := &discovery.EventHooks{
+		OnJoin: func(string) {
+			if srv := started.Load(); srv != nil {
+				srv.known.changed()
+			}
+		},
 		OnLeave: func(nodeName string) {
 			srv := started.Load()
 			if srv == nil {
 				return
 			}
+			srv.known.changed()
 			jobs := queue.RunningJobsOnNode(nodeName)
 			if len(jobs) == 0 {
 				return
@@ -2729,6 +2741,13 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 		adopted: make(map[string]bool),
 		ctx:     shutdownCtx,
 	}
+	srv.known.save = db.SaveNodes
+	srv.known.wake = make(chan struct{}, 1)
+	if nodes, err := db.LoadNodes(); err != nil {
+		slog.Warn("could not load the known nodes; those that are down are not listed", "error", err)
+	} else {
+		srv.known.restore(nodes)
+	}
 	started.Store(srv)
 
 	if len(cfg.Partitions) > 0 || len(cfg.Accounts) > 0 {
@@ -2750,6 +2769,7 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 
 	go dispatchLoop(shutdownCtx, srv)
 	go maintenanceLoop(shutdownCtx, srv)
+	go srv.watchNodes(shutdownCtx)
 	go reapUnclaimedJobs(srv, orphaned)
 	go walltimeEnforcer(shutdownCtx, srv)
 	go dispatchTimeoutEnforcer(shutdownCtx, srv)

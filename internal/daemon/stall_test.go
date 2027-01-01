@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -75,4 +76,24 @@ func TestConcurrentCordonsAndReservationsAreAllSaved(t *testing.T) {
 			t.Fatalf("round %d: %d cordons and %d reservations saved, want %d of each", round, len(cordons), len(reservations), want)
 		}
 	}
+}
+
+// Such a time cannot be written to the database, and would keep everything else from being saved.
+func TestAnImpossibleStartTimeInAClaimIsIgnored(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	m := newTestMaster(t)
+	w := store.NewWriter(db.SaveChanges)
+	defer func() { _ = w.Close() }()
+	m.persist, m.queue.OnJobChange = w, w.Job
+	id := m.submit(t, adminCtx(), simpleJob())
+	j := m.startJob(t, id, "node-a")
+	m.adoptReportedJobs("node-a", []*pb.RunningJob{{JobId: id, Attempt: j.Attempt, StartTime: math.MaxInt64 / 4}})
+	if got, _ := m.queue.GetJob(id); got.StartTime.After(time.Now()) {
+		t.Errorf("start time %s", got.StartTime)
+	}
+	m.submit(t, adminCtx(), simpleJob())
 }

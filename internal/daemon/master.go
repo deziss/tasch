@@ -1257,8 +1257,10 @@ func (s *schedulerServer) adoptReportedJobs(nodeName string, running []*pb.Runni
 			continue
 		}
 		var startTime time.Time
-		if claim.GetStartTime() > 0 {
-			startTime = time.Unix(claim.GetStartTime(), 0)
+		// A time far off cannot be right, and one beyond the year 9999 cannot even be saved, which
+		// would block every other change too.
+		if t := time.Unix(claim.GetStartTime(), 0); claim.GetStartTime() > 0 && t.Before(time.Now().Add(time.Hour)) {
+			startTime = t
 		}
 
 		if !s.state.AdoptRunning(claim.JobId, nodeName, claim.Attempt, startTime) {

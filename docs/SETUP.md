@@ -652,6 +652,37 @@ The database holds every job's captured output and environment variables in plai
 mode 0600, but every job runs as the same service account that owns it — so treat any submitted
 job as able to read every other job's stored secrets.
 
+### Exporting a master's state
+
+`tasch masters export --output FILE` writes the state of a **stopped** master to one file that a
+later version can import. Run it on the master, with the same config and account as the service. It
+does not change the master's data and refuses to run while the master does.
+
+- **Included:** all jobs, also finished ones, groups, fairshare usage, dead letters, cordons,
+  reservations, and the workspace environment variables of each user.
+- **Left out:** workspaces themselves, because they are containers on that machine.
+- **Secrets:** the file contains job environment variables and output in plain text. It is created
+  with mode 0600. On Windows, which has no such modes, put it in a directory only you can read.
+- **Damage:** the export stops at a record it cannot read and names it. `--skip-unreadable` leaves
+  such records of `tasch.db` out and lists them, in the output and in the file. Damaged Raft data
+  always stops it.
+
+With several masters, the state comes from the Raft data in `ha.data_dir`:
+
+1. Stop all masters, then export each of them.
+2. Compare the "last entry" each export prints. Keep the one with the highest term; if several share
+   it, the one among them with the highest index. Among a majority of the masters, that one holds
+   every change the cluster agreed on.
+3. Keep the other files until the import is done. Dead letters, history and user environments are
+   stored per master, and each file has only its own.
+
+Raft does not record on disk which of the last entries were agreed on, so the export may include a few
+that were not. A master elected as leader would have kept them too.
+
+The file is JSON Lines: a header, one record per line, and a last line with the counts and a SHA-256
+checksum of everything before it. The format is documented in `internal/export/format.go`. The
+checksum finds damage, not tampering.
+
 ## Health Endpoints
 
 | Endpoint | Port | Description |

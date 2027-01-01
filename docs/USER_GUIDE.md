@@ -191,6 +191,25 @@ a3f2b1c0   alice      3      exit status 1
 b7e4d2f1   bob        3      walltime exceeded (300s)
 ```
 
+### `tasch masters export` — Save a Master's State
+
+Writes the state of a stopped master to one file, for the upgrade to a later version.
+
+```bash
+tasch stop
+tasch masters export --output /backup/tasch.state
+```
+
+| Flag | Description |
+|------|-------------|
+| `--output`, `-o` | File to write (required) |
+| `--force` | Replace the file if it exists |
+| `--skip-unreadable` | Leave out records of `tasch.db` that cannot be read, and list them. Without it, the first one stops the export |
+
+The file holds job environment variables, which may be secrets. See
+[Exporting a master's state](SETUP.md#exporting-a-masters-state) for clusters and for what the file
+contains.
+
 ---
 
 ## CEL Expression Reference

@@ -53,6 +53,7 @@ Get started:
 	rootCmd.AddCommand(cli.ReserveCmd(loadConfig))
 	rootCmd.AddCommand(cli.WorkspaceCmd(loadConfig))
 	rootCmd.AddCommand(clusterCmd(loadConfig))
+	rootCmd.AddCommand(cli.MastersCmd(loadConfig))
 	rootCmd.AddCommand(doctorCmd(loadConfig))
 	rootCmd.AddCommand(firewallCmd(loadConfig))
 	rootCmd.AddCommand(tokenCmd())

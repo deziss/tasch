@@ -164,6 +164,7 @@ tasch jobs logs <id> [--follow]      # Stream logs
 tasch jobs failed                    # Dead letter queue
 
 tasch cluster status                 # Which master is the leader (HA)
+tasch masters export --output FILE   # Write a stopped master's state to a file
 tasch config validate                # Check config, warn on insecure settings
 tasch version                        # Build version, commit, toolchain
 

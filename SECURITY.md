@@ -39,6 +39,9 @@ Read this before deploying.
   8300 can read or rewrite cluster state. This mode is experimental; keep the port private.
 - **Workspaces.** Access to Docker amounts to root on the master. They are experimental and off by
   default; see [docs/WORKSPACE_LIFECYCLE.md](docs/WORKSPACE_LIFECYCLE.md).
+- **Web pages, with auth off.** Requests from other origins are refused, but a page that re-points its
+  own host name at this address (DNS rebinding) is not recognised as one. Turn authentication on if
+  a browser can reach the HTTP API.
 - **Cluster join, without a gossip key.** Any host can join, advertise fabricated resources,
   and be selected as a dispatch target.
 - **Secrets at rest.** Job environment variables are stored in BoltDB as plaintext JSON. With
@@ -80,7 +83,8 @@ silently change what already-running workloads can reach — so this is opt-in.
 Both modes run the job as PID 1's child in a fresh PID namespace, so it cannot see or signal
 another job's processes, and when the job's supervisor exits the kernel destroys the namespace —
 nothing it backgrounded survives. Both set `no_new_privs`, so a setuid binary or a file
-capability cannot be used to gain privilege. Both mask `/sys/fs/cgroup`, because a job's own
+capability cannot be used to gain privilege. Both start the job without any capabilities, so it
+cannot unmount what is hidden from it. Both mask `/sys/fs/cgroup`, because a job's own
 cgroup is owned by the account it runs as and a writable cgroupfs would let a job raise the very
 memory limit the scheduler set for it.
 

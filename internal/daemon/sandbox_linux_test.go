@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -579,4 +580,73 @@ func skipSandbox(t *testing.T, format string, args ...any) {
 		t.Fatalf(format, args...)
 	}
 	t.Skipf(format, args...)
+}
+
+// A job runs as uid 0 of its own namespace. With its capabilities it could simply unmount what
+// hides the daemon's credentials from it.
+func TestSandboxedJobCannotRemoveMasks(t *testing.T) {
+	requireNamespaces(t)
+	dir := dirOutsideTmp(t)
+	key := filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(key, []byte("TOP-SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{config.SandboxPrivate, config.SandboxStrict} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.Sandbox.Mode = mode
+			cfg.Sandbox.ScratchDir = t.TempDir()
+			cfg.Sandbox.WritablePaths = []string{dir}
+			cfg.TLS.KeyFile = key
+			out, _ := runSandboxed(t, cfg, "umount "+key+"; cat "+key+
+				"; unshare -Urm sh -c 'umount "+key+"; cat "+key+"'; grep CapEff /proc/self/status; touch "+dir+"/w && echo writable", nil)
+			if strings.Contains(out, "TOP-SECRET") {
+				t.Errorf("the job read the key after unmounting its mask:\n%s", out)
+			}
+			if !strings.Contains(out, "CapEff:\t0000000000000000") {
+				t.Errorf("the job still holds capabilities:\n%s", out)
+			}
+			if !strings.Contains(out, "writable") {
+				t.Errorf("the job can no longer write to its own paths:\n%s", out)
+			}
+		})
+	}
+}
+
+// A path bound through a symlink appears in the sandbox under the link's name.
+func TestStrictSandboxMasksThroughSymlinkedBinds(t *testing.T) {
+	requireNamespaces(t)
+	dir := dirOutsideTmp(t)
+	real, alias := filepath.Join(dir, "real"), filepath.Join(dir, "alias")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(real, "tls.key"), []byte("TOP-SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, named := range []string{real, alias} {
+		cfg := config.DefaultConfig()
+		cfg.Sandbox.Mode = config.SandboxStrict
+		cfg.Sandbox.ScratchDir = t.TempDir()
+		cfg.Sandbox.WritablePaths = []string{alias}
+		cfg.TLS.KeyFile = filepath.Join(named, "tls.key")
+		out, _ := runSandboxed(t, cfg, "ls "+alias+"; cat "+alias+"/tls.key", nil)
+		if strings.Contains(out, "TOP-SECRET") {
+			t.Errorf("key configured as %s was readable through the alias", cfg.TLS.KeyFile)
+		}
+		if !strings.Contains(out, "tls.key") {
+			t.Errorf("the alias was not bound at all: %s", out)
+		}
+	}
+}
+
+func TestSandboxHidesTheRaftDirectory(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.HA.DataDir = "/srv/raft"
+	if !slices.Contains(credentialPaths(cfg), "/srv/raft") {
+		t.Error("ha.data_dir holds every job's environment and is not masked")
+	}
 }

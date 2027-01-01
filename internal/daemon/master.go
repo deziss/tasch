@@ -61,6 +61,9 @@ type schedulerServer struct {
 	draining  *atomic.Bool
 	ctx       context.Context
 
+	// quotaMu is held from checking a queued limit until the job is queued; see lockQuota.
+	quotaMu sync.Mutex
+
 	// Circuit breaker
 	cb *circuitBreaker
 
@@ -686,6 +689,7 @@ func (s *schedulerServer) SubmitJob(ctx context.Context, req *pb.SubmitJobReques
 		}
 		jobs = len(array.Indices)
 	}
+	defer s.lockQuota()()
 	adm, err := s.admit(ctx, submission{
 		requirement: req.CelRequirement, user: req.User,
 		account: req.Account, partition: req.Partition,
@@ -835,6 +839,7 @@ func (s *schedulerServer) SubmitDistributedJob(ctx context.Context, req *pb.Subm
 	}
 	numNodes, gpusPerNode := int(req.NumNodes), int(req.GpusPerNode)
 
+	defer s.lockQuota()()
 	adm, err := s.admit(ctx, submission{
 		requirement: req.CelRequirement, user: req.User,
 		account: req.Account, partition: req.Partition,
@@ -871,6 +876,11 @@ func (s *schedulerServer) SubmitDistributedJob(ctx context.Context, req *pb.Subm
 		}
 		jobs = append(jobs, job)
 		jobIDs = append(jobIDs, job.ID)
+	}
+
+	// A gang over its limits on an idle cluster would only wait for the gang timeout and fail.
+	if ok, reason := s.policy.AdmitGroup(jobs, map[string]policy.Usage{}, map[string]int{}); !ok {
+		return nil, status.Errorf(codes.InvalidArgument, "this job can never start: %s", reason)
 	}
 
 	// All ranks or none: a partial gang can never start, and its ranks would sit in the queue.
@@ -2426,6 +2436,39 @@ func startHealthAndMetrics(srv *schedulerServer, cfg *config.Config) *http.Serve
 
 // --- Startup ---
 
+// restoreGroups registers the groups saved by an earlier run.
+func restoreGroups(queue *scheduler.GlobalScheduler, groups []*scheduler.JobGroup, save func(*scheduler.JobGroup) error) {
+	for _, g := range groups {
+		waiting := 0
+		for _, id := range g.JobIDs {
+			if job, ok := queue.GetJob(id); ok && job.State == scheduler.StateQueued {
+				waiting++
+			}
+		}
+		switch {
+		case g.State == "PENDING" && waiting > 0 && waiting == len(g.JobIDs):
+			// None of it has started, so it can simply go on waiting. The gang timeout counts
+			// from now: it bounds the wait for free nodes, not how long the master was down.
+			g.CreatedAt = time.Now()
+			if err := save(g); err != nil {
+				slog.Error("could not persist group on restore", "group_id", g.GroupID, "error", err)
+			}
+		case g.State == "PENDING" || g.State == "RUNNING":
+			g.State = "FAILED" // Can't resume mid-flight groups
+			// Nothing starts a rank without its group, so none may stay in the queue.
+			for _, id := range g.JobIDs {
+				if job, ok := queue.GetJob(id); ok && job.State == scheduler.StateQueued {
+					queue.Cancel(id)
+				}
+			}
+			if err := save(g); err != nil {
+				slog.Error("could not persist group on restore", "group_id", g.GroupID, "error", err)
+			}
+		}
+		queue.RegisterGroup(g)
+	}
+}
+
 // StartMaster initializes and runs the master scheduler.
 func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 	draining := &atomic.Bool{}
@@ -2525,15 +2568,7 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 		}
 	}
 	if groups, err := db.LoadGroups(); err == nil {
-		for _, g := range groups {
-			if g.State == "PENDING" || g.State == "RUNNING" {
-				g.State = "FAILED" // Can't resume mid-flight groups
-				if err := db.SaveGroup(g); err != nil {
-					slog.Error("could not persist group on restore", "group_id", g.GroupID, "error", err)
-				}
-			}
-			queue.RegisterGroup(g)
-		}
+		restoreGroups(queue, groups, db.SaveGroup)
 	}
 	if usage, err := db.LoadFairshare(); err == nil && len(usage) > 0 {
 		fairshare.Restore(usage)

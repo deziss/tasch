@@ -19,6 +19,8 @@ Closes the known ways around Tasch's own protections. Read "Changed" before upgr
   and every array task counts against `max_queued_jobs`.
 - **`api.tls` without `tls.enabled` is an error.** It used to serve plaintext.
 - **`workspace.host_address` must be an IP address**, and IDE ports are published only there.
+- **Sandboxed jobs hold no capabilities**, although they still appear as uid 0. This matters mainly
+  on workers that run as root: such a job can no longer override file permissions.
 - **Draining stops queued jobs from starting.** They run after the restart.
 
 ### Security
@@ -26,9 +28,10 @@ Closes the known ways around Tasch's own protections. Read "Changed" before upgr
 - The HTTP API's log stream requires a login, and every RPC now has an explicit list of roles. Any
   user's token could previously receive other teams' jobs and secrets, or report false results.
 - Requests without an identity get no access; they were treated as an administrator.
-- Sandboxed jobs cannot read Tasch's config, token or TLS key.
+- Sandboxed jobs cannot read Tasch's config, token or TLS key. They now run without any Linux
+  capabilities; they could previously unmount whatever was hidden from them.
 - Workspace containers run with fewer privileges and with limits, and keep secrets out of process
-  arguments and listings. Other web origins cannot control them.
+  arguments and listings. Requests from other web origins are refused.
 - GitHub Actions, build tools and base images are pinned. Releases are built with Go 1.27.5.
 
 ### Fixed
@@ -39,7 +42,8 @@ Closes the known ways around Tasch's own protections. Read "Changed" before upgr
 - `tasch jobs logs` left open blocked the master's shutdown, and a stalled viewer could block
   scheduling. Lines written while the backlog was being sent are no longer lost.
 - A gang whose ranks did not all fit in the queue left some of them there for ever. Gangs no longer
-  start on cordoned nodes.
+  start on cordoned nodes, are refused at submit if their account could never run them, and survive
+  a master restart while they wait.
 - The sandbox tests had been skipping themselves everywhere, and the end-to-end suite had been
   failing unnoticed. CI now runs both.
 

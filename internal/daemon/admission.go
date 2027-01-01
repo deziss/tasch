@@ -39,6 +39,16 @@ type admitted struct {
 	memoryMB          int
 }
 
+// lockQuota serialises submissions while limits are configured, and returns the unlock function.
+// Otherwise several submissions could each see room for one more job, or one more array.
+func (s *schedulerServer) lockQuota() func() {
+	if !s.policy.Enabled() {
+		return func() {}
+	}
+	s.quotaMu.Lock()
+	return s.quotaMu.Unlock
+}
+
 // admit decides whether a submission may be queued, and as what.
 //
 // Single jobs, arrays and distributed jobs all pass through here. Each used to check what its

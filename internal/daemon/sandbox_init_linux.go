@@ -8,9 +8,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // prSetNoNewPrivs is prctl(2)'s PR_SET_NO_NEW_PRIVS. Once set it cannot be unset, and it is
@@ -197,28 +201,41 @@ func maskPath(path, scratch string, scratchFD int) error {
 		syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "")
 }
 
-// maskInRoot hides a host path inside a staged rootfs, if anything bound into it exposes it.
+// maskInRoot hides a host path inside a staged rootfs, under every name a bind gives it.
 //
-// The path is resolved on the host first. Inside the staged tree an absolute symlink still points
-// at the host's filesystem, so mounting over the link would cover the wrong file and leave the
-// target readable through its real name.
-func maskInRoot(root, path string) error {
+// Names are resolved on the host. Inside the staged tree an absolute symlink still points at the
+// host's filesystem, so mounting over a link would cover the wrong file; and a path bound through
+// a symlink appears under the link's name, not its real one.
+func maskInRoot(root, path string, binds []string) error {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return nil // not on this host, so nothing bound can contain it
 	}
-	target := filepath.Join(root, resolved)
-	info, err := os.Lstat(target)
-	if err != nil {
-		return nil // not visible in the sandbox
-	}
-	if info.IsDir() {
-		err = coverPath(target)
-	} else {
-		err = syscall.Mount("/dev/null", target, "", syscall.MS_BIND, "")
-	}
-	if err != nil {
-		return fmt.Errorf("mask %s: %w", path, err)
+	for _, bind := range binds {
+		source, err := filepath.EvalSymlinks(bind)
+		if err != nil || !under(resolved, source) {
+			continue
+		}
+		rel, err := filepath.Rel(source, resolved)
+		if err != nil {
+			return fmt.Errorf("mask %s: %w", path, err)
+		}
+		target := filepath.Join(root, bind, rel)
+		info, err := os.Lstat(target)
+		if os.IsNotExist(err) {
+			continue // a later bind covers this part
+		}
+		if err != nil {
+			return fmt.Errorf("mask %s: %w", path, err)
+		}
+		if info.IsDir() {
+			err = coverPath(target)
+		} else {
+			err = syscall.Mount("/dev/null", target, "", syscall.MS_BIND, "")
+		}
+		if err != nil {
+			return fmt.Errorf("mask %s: %w", path, err)
+		}
 	}
 	return nil
 }
@@ -267,8 +284,9 @@ func buildStrictRoot(spec *sandboxSpec) error {
 		}
 	}
 
+	binds := slices.Concat(spec.ReadOnly, spec.Writable, []string{"/sys"})
 	for _, p := range spec.Masked {
-		if err := maskInRoot(root, p); err != nil {
+		if err := maskInRoot(root, p, binds); err != nil {
 			return err
 		}
 	}
@@ -614,6 +632,35 @@ func sandboxShellPath(spec *sandboxSpec) string {
 	return spec.Shell
 }
 
+// dropJobCapabilities makes sure that what this thread starts holds no capabilities.
+//
+// The job is uid 0 here, and exec gives uid 0 everything in the bounding set. With CAP_SYS_ADMIN it
+// could unmount the masks over the daemon's credentials and over cgroupfs. Without it those mounts
+// are out of reach, also from a user namespace the job creates itself, where the kernel locks them.
+// This process keeps its own capabilities, which also stops the job from tracing it.
+func dropJobCapabilities() error {
+	for c := uintptr(0); ; c++ {
+		err := unix.Prctl(unix.PR_CAPBSET_DROP, c, 0, 0, 0)
+		if err == unix.EINVAL && c > unix.CAP_SYS_ADMIN {
+			break // past the last capability this kernel knows
+		}
+		if err != nil {
+			return fmt.Errorf("drop capability %d: %w", c, err)
+		}
+	}
+	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var sets [2]unix.CapUserData
+	if err := unix.Capget(&header, &sets[0]); err != nil {
+		return fmt.Errorf("read capabilities: %w", err)
+	}
+	// Clearing the inheritable set clears the ambient one with it.
+	sets[0].Inheritable, sets[1].Inheritable = 0, 0
+	if err := unix.Capset(&header, &sets[0]); err != nil {
+		return fmt.Errorf("clear inheritable capabilities: %w", err)
+	}
+	return nil
+}
+
 // superviseJob starts the job and acts as init for its namespace: it forwards termination
 // signals, reaps every orphan the job leaves behind, and reports the job's own exit status.
 //
@@ -632,6 +679,11 @@ func superviseJob(spec *sandboxSpec) (int, error) {
 		Sys: &syscall.SysProcAttr{Setpgid: true},
 	}
 	shell := sandboxShellPath(spec)
+	// Capabilities belong to a thread, and the job inherits those of the one that forks it.
+	runtime.LockOSThread()
+	if err := dropJobCapabilities(); err != nil {
+		return 0, err
+	}
 	pid, err := syscall.ForkExec(shell, []string{filepath.Base(shell), "-c", spec.Command}, attr)
 	if err != nil {
 		return 0, fmt.Errorf("start job inside sandbox: %w", err)

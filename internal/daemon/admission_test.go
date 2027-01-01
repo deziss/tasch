@@ -2,11 +2,13 @@ package daemon
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	pb "github.com/deziss/tasch/api/v1"
 	"github.com/deziss/tasch/internal/config"
+	"github.com/deziss/tasch/pkg/scheduler"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -163,18 +165,20 @@ func TestGangSchedulingSkipsCordonedNodes(t *testing.T) {
 	}
 }
 
-// Each rank fits the quota alone; together they do not.
+// Each rank fits beside the running job alone; together they do not.
 func TestGangSchedulingRespectsRunningQuota(t *testing.T) {
 	m := newTestMaster(t, teamAccounts).withNodes(
 		member("node-a", nodeAd(8, 16000, 4)), member("node-b", nodeAd(8, 16000, 4)))
 	connectWorkers(t, m, "node-a", "node-b")
+	first := m.submit(t, userCtx("carol"), &pb.SubmitJobRequest{CelRequirement: "true", Command: "true", GpusRequired: 1})
+	m.startJob(t, first, "node-a")
 	if _, err := m.SubmitDistributedJob(userCtx("carol"), &pb.SubmitDistributedJobRequest{
-		CelRequirement: "true", Command: "train", NumNodes: 2, GpusPerNode: 2}); err != nil {
+		CelRequirement: "true", Command: "train", NumNodes: 2, GpusPerNode: 1}); err != nil {
 		t.Fatal(err)
 	}
 	dispatchGangGroups(m.schedulerServer)
-	if running := m.queue.RunningJobs(); len(running) != 0 {
-		t.Fatalf("%d ranks started with 4 GPUs in total; the account is limited to 2", len(running))
+	if running := m.queue.RunningJobs(); len(running) != 1 {
+		t.Fatalf("%d jobs hold GPUs; the account is limited to 2 GPUs and the gang needs both", len(running))
 	}
 }
 
@@ -185,4 +189,68 @@ func TestArrayErrorNamesTheArray(t *testing.T) {
 	if !strings.Contains(err.Error(), "array") {
 		t.Fatalf("error %q does not mention the array", err)
 	}
+}
+
+// A gang held back by a drain has to survive the restart, and one that cannot must not leave its
+// ranks in the queue.
+func TestGangsAfterARestart(t *testing.T) {
+	m := newTestMaster(t)
+	old := time.Now().Add(-time.Hour)
+	add := func(group string, states ...string) *scheduler.JobGroup {
+		g := &scheduler.JobGroup{GroupID: group, NumNodes: len(states), State: "PENDING", CreatedAt: old}
+		for i, state := range states {
+			id := group + "-r" + itoa(i)
+			g.JobIDs = append(g.JobIDs, id)
+			if state == scheduler.StateQueued {
+				if err := m.queue.Enqueue(&scheduler.Job{ID: id, GroupID: group, Requirement: "true"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return g
+	}
+	whole := add("whole", scheduler.StateQueued, scheduler.StateQueued)
+	partial := add("partial", scheduler.StateQueued, "gone")
+	restoreGroups(m.queue, []*scheduler.JobGroup{whole, partial}, func(*scheduler.JobGroup) error { return nil })
+
+	pending := m.queue.PendingGroups()
+	if len(pending) != 1 || pending[0].GroupID != "whole" {
+		t.Fatalf("pending groups = %v, want only the complete one", pending)
+	}
+	if time.Since(pending[0].CreatedAt) > time.Minute {
+		t.Error("the gang keeps its old creation time and would time out at once")
+	}
+	if job, ok := m.queue.GetJob("partial-r0"); ok && job.State == scheduler.StateQueued {
+		t.Error("a rank of a gang that cannot start is still queued")
+	}
+}
+
+func TestQueuedQuotaHoldsUnderConcurrentSubmits(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		m := newTestMaster(t, teamAccounts)
+		var wg sync.WaitGroup
+		for i := 0; i < 64; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if i%2 == 0 {
+					_, _ = m.SubmitJob(userCtx("alice"), &pb.SubmitJobRequest{CelRequirement: "true", Command: "echo"})
+				} else {
+					_, _ = m.SubmitDistributedJob(userCtx("alice"), &pb.SubmitDistributedJobRequest{CelRequirement: "true", Command: "echo", NumNodes: 1})
+				}
+			}()
+		}
+		wg.Wait()
+		if n := len(m.queue.QueuedJobs()); n != 3 {
+			t.Fatalf("round %d: %d jobs queued, the limit is 3", round, n)
+		}
+	}
+}
+
+// It would otherwise wait out the gang timeout and fail without saying why.
+func TestGangLargerThanItsQuotaIsRefused(t *testing.T) {
+	m := newTestMaster(t, teamAccounts)
+	_, err := m.SubmitDistributedJob(userCtx("carol"), &pb.SubmitDistributedJobRequest{
+		CelRequirement: "true", Command: "train", NumNodes: 3, GpusPerNode: 1})
+	wantCode(t, err, codes.InvalidArgument)
 }

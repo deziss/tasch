@@ -117,6 +117,9 @@ func credentialPaths(cfg *config.Config) []string {
 	if dir, err := config.StateDir(); err == nil {
 		paths = append(paths, dir)
 	}
+	if cfg.HA.DataDir != "" {
+		paths = append(paths, cfg.HA.DataDir) // replicated jobs, with their environments
+	}
 	return paths
 }
 

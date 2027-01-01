@@ -911,7 +911,7 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	if c.API.Enabled {
+	if c.API.Enabled || c.Workspace.Enabled { // both are served on api.bind
 		if c.API.Bind == "" {
 			return fmt.Errorf("api.bind is required when the HTTP API is enabled")
 		}

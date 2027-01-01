@@ -107,7 +107,7 @@ func startHTTPAPI(srv *schedulerServer, cfg *config.Config, authn *auth.Authenti
 
 	slog.Info("http api listening", "addr", cfg.API.Bind, "tls", cfg.API.TLS && cfg.TLS.Enabled,
 		"cors_origins", cfg.API.CORSOrigins)
-	if !cfg.API.TLS && !strings.HasPrefix(cfg.API.Bind, "127.0.0.1") &&
+	if !(cfg.API.TLS && cfg.TLS.Enabled) && !strings.HasPrefix(cfg.API.Bind, "127.0.0.1") &&
 		!strings.HasPrefix(cfg.API.Bind, "localhost") {
 		slog.Warn("the http api is bound off-loopback without TLS, so tokens and job commands " +
 			"travel in cleartext; put it behind a TLS-terminating proxy or set api.tls")

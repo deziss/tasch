@@ -31,3 +31,13 @@ func TestValidateChecksWorkspaceSettings(t *testing.T) {
 		t.Errorf("the defaults set no ceilings: %+v", w)
 	}
 }
+
+// The workspace API listens on api.bind even when the scheduler API is off.
+func TestValidateChecksTheListenerWhenOnlyWorkspacesUseIt(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Workspace.Enabled = true
+	cfg.API.TLS = true
+	if err := cfg.Validate(); err == nil {
+		t.Error("api.tls without tls.enabled was accepted, so tokens would travel in cleartext")
+	}
+}

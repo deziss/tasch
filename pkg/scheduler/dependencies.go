@@ -46,10 +46,10 @@ func (gs *GlobalScheduler) eligibilityLocked(job *Job, arrayRunning map[string]i
 	for _, depID := range job.DependsOn {
 		dep, known := gs.jobs[depID]
 		if !known {
-			// The dependency has been pruned, which only happens to jobs that reached a terminal
-			// state long enough ago that anything waiting on them was already released or failed
-			// at the time. Treating it as satisfied is the only option that does not strand the
-			// job forever.
+			// PruneTerminal keeps whatever a queued job depends on, so either this job has run
+			// before, which means the dependency was satisfied then, or the record was lost some
+			// other way. Treating it as satisfied is the only option that does not strand the job
+			// forever.
 			continue
 		}
 		switch state, mode := dep.State, dependencyMode(job); {

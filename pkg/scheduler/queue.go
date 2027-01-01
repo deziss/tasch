@@ -409,6 +409,27 @@ func (gs *GlobalScheduler) RestoreRunning(job *Job) {
 	gs.jobs[job.ID] = job
 }
 
+// Restore loads the jobs saved by an earlier run. Call it before the scheduler is in use.
+//
+// It is not Enqueue. These jobs were accepted already, so MaxQueueSize does not apply: lowering it
+// must not drop them. No hook runs, because nothing changed. Finished jobs are loaded too, since a
+// job waiting on one needs to know how it ended.
+func (gs *GlobalScheduler) Restore(jobs []*Job) {
+	gs.mu.Lock()
+	defer gs.mu.Unlock()
+	for _, saved := range jobs {
+		if _, tracked := gs.jobs[saved.ID]; tracked {
+			continue // what is in memory is newer, and may already be in the heap
+		}
+		job := saved.Copy()
+		job.index = -1
+		gs.jobs[job.ID] = job
+		if job.State == StateQueued {
+			heap.Push(&gs.queue, job)
+		}
+	}
+}
+
 // AdoptRunning restores a job to RUNNING on a node, as reported by a worker after a master
 // restart.
 //
@@ -609,15 +630,28 @@ func IsTerminal(state string) bool {
 //
 // Pruning only affects the in-memory view. The database keeps the durable history, and
 // GetJobStatus already falls back to it for a job that is no longer resident.
+//
+// A job that a queued one depends on stays, however old: an unknown dependency counts as
+// satisfied, so dropping a failed one would release the job that must not run after it.
 func (gs *GlobalScheduler) PruneTerminal(maxAge time.Duration) int {
 	cutoff := time.Now().Add(-maxAge)
 
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 
+	// Collected up front, so that pruning does not search the queue once per finished job.
+	needed := make(map[string]bool)
+	for _, job := range gs.jobs {
+		if job.State == StateQueued {
+			for _, id := range job.DependsOn {
+				needed[id] = true
+			}
+		}
+	}
+
 	pruned := 0
 	for id, job := range gs.jobs {
-		if !IsTerminal(job.State) {
+		if !IsTerminal(job.State) || needed[id] {
 			continue
 		}
 		// A terminal job with no end time is malformed; treat it as prunable.

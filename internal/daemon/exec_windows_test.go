@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -340,6 +341,15 @@ func TestJobObjectCPUCapIsApplied(t *testing.T) {
 	if cg.cpuCapPct < 1 || cg.cpuCapPct > 100 {
 		t.Fatalf("cpuCapPct = %d, want a percentage between 1 and 100", cg.cpuCapPct)
 	}
+	// Ask Windows what it enforces: a rate 100 times too low looks fine in cpuCapPct.
+	var rate jobObjectCPURateControlInformation
+	if err := windows.QueryInformationJobObject(cg.job, windows.JobObjectCpuRateControlInformation,
+		uintptr(unsafe.Pointer(&rate)), uint32(unsafe.Sizeof(rate)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := uint32(10000 / runtime.NumCPU()); rate.MaxCPURate != want {
+		t.Errorf("one core of %d is a rate of %d per 10000, want %d", runtime.NumCPU(), rate.MaxCPURate, want)
+	}
 	if desc := cg.limitsDescription(); !strings.Contains(desc, "cpu<=") {
 		t.Fatalf("limitsDescription() = %q, want it to mention the CPU cap", desc)
 	}
@@ -411,7 +421,7 @@ func TestCmdShellRunsAWindowsCommand(t *testing.T) {
 
 	setWorkerShell("")
 	cmd, err := prepareCommand(context.Background(), "echo %COMPUTERNAME%",
-		[]string{"PATH=" + goodPATH()}, cg, nil)
+		jobEnvironment(os.Environ(), nil, nil), cg, nil)
 	if err != nil {
 		t.Fatalf("prepareCommand: %v", err)
 	}
@@ -444,7 +454,8 @@ func TestPowerShellQuotingSurvivesEncoding(t *testing.T) {
 	defer func() { _ = cg.Close() }()
 
 	setWorkerShell("")
-	env := []string{shellEnvVar + "=powershell", "PATH=" + goodPATH()}
+	// PowerShell never returns if it is started without the usual Windows variables.
+	env := jobEnvironment(os.Environ(), nil, map[string]string{shellEnvVar: "powershell"})
 	cmd, err := prepareCommand(context.Background(), command, env, cg, nil)
 	if err != nil {
 		t.Fatalf("prepareCommand: %v", err)

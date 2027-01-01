@@ -3,6 +3,7 @@ package ha
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"testing"
 	"time"
@@ -251,26 +252,12 @@ func indexOf(nodes []*Node, target *Node) int {
 
 // freePortBase reserves a contiguous run of n free localhost ports and returns the first.
 //
-// The listeners are closed before the run is returned: raft binds them itself. That leaves a
-// small race with anything else on the machine, which is why the range is probed as a block
-// rather than one port at a time.
+// The listeners are closed before the run is returned: raft binds them itself. The ports are below
+// the range the OS gives to outgoing connections, or one of those could take a port in between.
 func freePortBase(t *testing.T, n int) int {
 	t.Helper()
-	listeners := make([]net.Listener, 0, n)
-	defer func() {
-		for _, l := range listeners {
-			_ = l.Close()
-		}
-	}()
-
-	for attempt := 0; attempt < 20; attempt++ {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("reserve port: %v", err)
-		}
-		base := l.Addr().(*net.TCPAddr).Port
-		_ = l.Close()
-
+	for range 100 {
+		base := 15000 + rand.IntN(17000)
 		ok := true
 		block := make([]net.Listener, 0, n)
 		for i := 0; i < n; i++ {

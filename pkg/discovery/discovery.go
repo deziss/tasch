@@ -42,29 +42,33 @@ func (m *metaDelegate) GetBroadcasts(overhead, limit int) [][]byte { return nil 
 func (m *metaDelegate) LocalState(join bool) []byte                { return nil }
 func (m *metaDelegate) MergeRemoteState(buf []byte, join bool)     {}
 
-// eventDelegate implements memberlist.EventDelegate to detect node join/leave.
+// eventDelegate implements memberlist.EventDelegate to keep the roster and detect node join/leave.
 type eventDelegate struct {
+	roster  *roster
 	onJoin  func(name string)
 	onLeave func(name string)
 }
 
 func (e *eventDelegate) NotifyJoin(node *memberlist.Node) {
+	e.roster.put(node)
 	if e.onJoin != nil {
 		e.onJoin(node.Name)
 	}
 }
 
 func (e *eventDelegate) NotifyLeave(node *memberlist.Node) {
+	e.roster.remove(node.Name)
 	if e.onLeave != nil {
 		e.onLeave(node.Name)
 	}
 }
 
-func (e *eventDelegate) NotifyUpdate(node *memberlist.Node) {}
+func (e *eventDelegate) NotifyUpdate(node *memberlist.Node) { e.roster.put(node) }
 
 // NodeDiscovery manages the SWIM-gossip protocol for automatic worker discovery
 type NodeDiscovery struct {
-	list *memberlist.Memberlist
+	list   *memberlist.Memberlist
+	roster *roster
 }
 
 // EventHooks holds optional callbacks for cluster membership events.
@@ -133,16 +137,18 @@ func NewNodeDiscovery(nodeName string, bindPort int, meta []byte, advertiseAddr 
 		config.Delegate = &metaDelegate{meta: meta}
 	}
 
+	events := &eventDelegate{roster: &roster{}}
 	if hooks != nil {
-		config.Events = &eventDelegate{onJoin: hooks.OnJoin, onLeave: hooks.OnLeave}
+		events.onJoin, events.onLeave = hooks.OnJoin, hooks.OnLeave
 	}
+	config.Events = events
 
 	list, err := memberlist.Create(config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create memberlist: %w", err)
 	}
 
-	return &NodeDiscovery{list: list}, nil
+	return &NodeDiscovery{list: list, roster: events.roster}, nil
 }
 
 // Join connects to an existing cluster by contacting a known seed node (e.g., master)
@@ -155,7 +161,7 @@ func (d *NodeDiscovery) Join(existingNodes []string) error {
 	return nil
 }
 
-// Members returns a list of all currently known active nodes in the cluster.
+// Members returns a list of all currently known active nodes in the cluster. They must not be changed.
 //
 // It answers "no members" rather than panicking when discovery is not running. Every caller is
 // on a scheduling path, and for a scheduler an empty membership is the safe reading: it
@@ -165,7 +171,7 @@ func (d *NodeDiscovery) Members() []*memberlist.Node {
 	if d == nil || d.list == nil {
 		return nil
 	}
-	return d.list.Members()
+	return d.roster.members()
 }
 
 // Shutdown gracefully leaves the cluster

@@ -13,6 +13,7 @@ import (
 	"github.com/deziss/tasch/api/v1/v1connect"
 	"github.com/deziss/tasch/internal/auth"
 	"github.com/deziss/tasch/internal/config"
+	"github.com/deziss/tasch/internal/ha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -88,17 +89,23 @@ func wantInternalWithoutDetail(t *testing.T, err error) {
 	}
 }
 
+type panickingStore struct{ ha.Store }
+
+func (panickingStore) IsLeader() bool { panic("secret detail") }
+
 func TestHTTPAPIReportsPanicsAsInternal(t *testing.T) {
 	m := newTestMaster(t, func(cfg *config.Config) { cfg.API.Enabled = true })
 	authn, err := auth.New(m.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.index = nil // listing jobs now panics
+	// Not a nil dereference: that is a hardware fault first, and tracing one can crash the Go runtime
+	// on Windows under the race detector.
+	m.state = panickingStore{m.state}
 	base := "http://" + startHTTPAPIOnFreePort(t, m.schedulerServer, m.cfg, authn)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err = httpClientWithToken(base, "").ListJobs(ctx, connect.NewRequest(&pb.ListJobsRequest{}))
+	_, err = httpClientWithToken(base, "").ClusterStatus(ctx, connect.NewRequest(&pb.ClusterStatusRequest{}))
 	if code := connect.CodeOf(err); code != connect.CodeInternal {
 		t.Fatalf("code = %s (%v), want internal", code, err)
 	}

@@ -1,0 +1,159 @@
+# Values for the Tasch chart. README.md explains the security choices; values.schema.json refuses
+# anything misspelt.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/deziss/tasch
+  tag: ""          # defaults to the chart's appVersion
+  digest: ""       # sha256:..., preferred over the tag when set
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Login. Both Secrets are yours to create; the chart never generates or prints a token.
+auth:
+  # Every identity and its token, in the format of auth.principals_file. Mounted by the master only.
+  principalsSecret:
+    name: ""
+    key: principals.yaml
+  # The token of the one principal with role "worker". Mounted by the workers only.
+  workerTokenSecret:
+    name: ""
+    key: token
+
+gossip:
+  # A base64 key of 16, 24 or 32 bytes: openssl rand -base64 32
+  secret:
+    name: ""
+    key: gossip.key
+  profile: lan
+
+# TLS for gRPC is always on. Either name two Secrets holding tls.crt, tls.key and ca.crt, or let
+# cert-manager make them.
+tls:
+  server:
+    secretName: ""
+  worker:
+    secretName: ""
+  certManager:
+    enabled: false
+    # Create a private CA for this release. Otherwise name an issuer that sets ca.crt.
+    selfSigned: false
+    issuerRef:
+      name: ""
+      kind: Issuer
+      group: cert-manager.io
+    # Tasch reads certificates at start only, so restart the pods after a renewal.
+    duration: 8760h
+    renewBefore: 720h
+
+master:
+  # Only 1 for now. Several masters come with a later version.
+  replicas: 1
+  hostUsers: false
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+  persistence:
+    size: 10Gi
+    storageClassName: ""   # the cluster's default
+  maxQueueSize: 10000
+  maxRetries: 3
+  jobHistoryDays: 7
+  # How long a stopping master waits for running jobs. They are on the workers and survive a master
+  # restart, so there is little to wait for.
+  drainTimeoutSeconds: 10
+  terminationGracePeriodSeconds: 40
+  # More keys for the master's config file, such as partitions, accounts or preemption.
+  extraConfig: {}
+  nodeSelector:
+    kubernetes.io/os: linux
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  podAnnotations: {}
+  # With one master this blocks every voluntary eviction, node drains included, until you delete it.
+  podDisruptionBudget:
+    enabled: false
+
+worker:
+  enabled: true
+  # Jobs run inside the worker container, so their programs must be in this image. Empty uses the
+  # image above, which has little more than a shell.
+  image:
+    repository: ""
+    tag: ""
+    digest: ""
+  # A user namespace: root in the pod is nobody on the node. Needs Linux 6.3 and containerd 2.0.
+  hostUsers: false
+  # The worker advertises the whole node's CPU and memory to the master, not these limits. Without
+  # per-job limits, a job that passes the memory limit takes the whole worker with it.
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+  maxConcurrentJobs: 4
+  # The directory jobs work in, on the node's disk.
+  scratchSizeLimit: 10Gi
+  sandbox:
+    # none, private or strict. Only "none" works in the default pod; see README.md.
+    mode: none
+    network: host
+    writablePaths: []
+  # Per-job --cpus and --memory: "" (off), "cgroupOptions" (Kubernetes 1.38, feature gate
+  # CgroupOptions) or "runtimeClass" (containerd's cgroup_writable, named in runtimeClassName).
+  jobLimits: ""
+  # Must be true for a sandbox or for job limits. It runs the worker as root inside its user
+  # namespace and loosens seccomp or AppArmor. It never makes the pod privileged.
+  allowRelaxedPodSecurity: false
+  # Replaces the relaxed seccomp profile, for example with a Localhost one installed on the nodes.
+  seccompProfile: {}
+  runtimeClassName: ""
+  gpu:
+    enabled: false
+    resourceName: nvidia.com/gpu
+    count: 1
+  # Upgrades do not restart workers, because that kills their running jobs. See README.md.
+  updateStrategy:
+    type: OnDelete
+  # How long a deleted worker pod waits for its jobs to finish.
+  terminationGracePeriodSeconds: 600
+  extraConfig: {}
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  nodeSelector:
+    kubernetes.io/os: linux
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  podAnnotations: {}
+
+networkPolicy:
+  enabled: true
+  # Who else may reach the master's gRPC port, as NetworkPolicy "from" entries.
+  clientFrom: []
+  # Who may read /metrics, for example your Prometheus.
+  metricsFrom: []
+  # Where jobs may connect, besides DNS, the master and other workers. The default is everywhere
+  # but link-local addresses, which is where cloud metadata services answer.
+  workerEgress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [169.254.0.0/16]
+        - ipBlock:
+            cidr: ::/0
+            except: [fe80::/10]
+
+serviceMonitor:
+  enabled: false
+  labels: {}
+  interval: 30s

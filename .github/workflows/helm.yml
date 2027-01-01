@@ -1,0 +1,117 @@
+name: Helm chart
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Keep equal to ci.yml.
+  GO_VERSION: "1.27.5"
+  HELM_VERSION: v4.3.3
+  KUBECONFORM_VERSION: v0.8.0
+  KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+  CERT_MANAGER_VERSION: v1.22.0
+  CERT_MANAGER_SHA256: 31988d40b809e2a07393c3fbcb954601bc262fb50e2c6bfb394f8acf57a348fd
+
+jobs:
+  render:
+    name: Lint, assert and validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Install kubeconform
+        run: |
+          mkdir -p "$RUNNER_TEMP/kubeconform"
+          cd "$RUNNER_TEMP/kubeconform"
+          curl -sSfLO "https://github.com/yannh/kubeconform/releases/download/$KUBECONFORM_VERSION/kubeconform-linux-amd64.tar.gz"
+          echo "$KUBECONFORM_SHA256  kubeconform-linux-amd64.tar.gz" | sha256sum -c
+          tar -xzf kubeconform-linux-amd64.tar.gz kubeconform
+          echo "$PWD" >> "$GITHUB_PATH"
+      - run: deploy/helm/check.sh
+
+  # A real install: submit jobs, restart the master, restart a worker.
+  kind:
+    name: Install on Kubernetes ${{ matrix.kubernetes }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kubernetes: "1.35"
+            node: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+          - kubernetes: "1.36"
+            node: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          - kubernetes: "1.37"
+            node: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          node_image: ${{ matrix.node }}
+          cluster_name: tasch
+      - name: Build and load the image
+        run: |
+          docker build -t tasch:ci .
+          kind load docker-image tasch:ci --name tasch
+      - run: deploy/helm/kind-test.sh install
+      - run: deploy/helm/kind-test.sh smoke
+      - if: failure()
+        run: deploy/helm/kind-test.sh logs
+
+  # Whether a sandbox and job limits really work in a worker pod has only been worked out, not seen
+  # on a kubelet. This says; a failure here does not fail the run.
+  relaxed:
+    name: Relaxed worker, ${{ matrix.sandbox }} sandbox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        sandbox: [private, strict]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          cluster_name: tasch
+          config: deploy/helm/kind-cgroup-writable.yaml
+      - name: Build and load the image
+        run: |
+          docker build -t tasch:ci .
+          kind load docker-image tasch:ci --name tasch
+          printf 'apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata: {name: cgroup-rw}\nhandler: cgroup-rw\n' | kubectl apply -f -
+      - run: >-
+          deploy/helm/kind-test.sh install
+          --set worker.allowRelaxedPodSecurity=true --set worker.sandbox.mode=${{ matrix.sandbox }}
+          --set worker.jobLimits=runtimeClass --set worker.runtimeClassName=cgroup-rw
+      - run: deploy/helm/kind-test.sh isolation
+      - if: failure()
+        run: deploy/helm/kind-test.sh logs

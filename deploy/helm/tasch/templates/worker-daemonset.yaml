@@ -1,0 +1,195 @@
+{{- if .Values.worker.enabled }}
+{{- $full := include "tasch.fullname" . -}}
+{{- $w := .Values.worker -}}
+{{- $relaxed := include "tasch.relaxed" . -}}
+{{- $sandboxed := ne $w.sandbox.mode "none" -}}
+{{- $image := include "tasch.image" (dict "root" . "override" $w.image) -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $full }}-worker
+  labels:
+    {{- include "tasch.labels" (dict "root" . "component" "worker") | nindent 4 }}
+spec:
+  updateStrategy:
+    {{- toYaml $w.updateStrategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "tasch.selector" (dict "root" . "component" "worker") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tasch.labels" (dict "root" . "component" "worker") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmaps.yaml") . | sha256sum }}
+        {{- with $w.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ $full }}-worker
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostUsers: {{ $w.hostUsers }}
+      terminationGracePeriodSeconds: {{ int $w.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- include "tasch.podSecurityContext" . | nindent 8 }}
+      {{- with $w.runtimeClassName }}
+      runtimeClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $w.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      initContainers:
+        # A worker is known by its node's name, so that cordons and history survive its pod. The
+        # config file takes no variables, hence this.
+        - name: config
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - sh
+            - -ec
+            - |
+              mkdir -p /etc/tasch/gossip /etc/tasch/tls
+              sed "s/__NODE_NAME__/$NODE_NAME/" /template/config.yaml > /etc/tasch/config.yaml
+          env:
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+          securityContext:
+            {{- include "tasch.lockedDown" . | nindent 12 }}
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - {name: template, mountPath: /template, readOnly: true}
+            - {name: config, mountPath: /etc/tasch}
+      containers:
+        - name: worker
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["start", "--config", "/etc/tasch/config.yaml"]
+          env:
+            - {name: TASCH_DATA_DIR, value: /var/lib/tasch}
+            - {name: HOME, value: /var/lib/tasch}
+            - name: TASCH_ADVERTISE_ADDR
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: TASCH_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.workerTokenSecret.name }}
+                  key: {{ .Values.auth.workerTokenSecret.key | quote }}
+            {{- with $w.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - {name: metrics, containerPort: 9090}
+          securityContext:
+            {{- include "tasch.lockedDown" . | nindent 12 }}
+            capabilities:
+              drop: [ALL]
+              {{- if $sandboxed }}
+              # Held inside the user namespace only. The sandbox mounts with the first, and takes
+              # every capability away from the job with the second.
+              add: [SYS_ADMIN, SETPCAP]
+              {{- end }}
+            {{- if $relaxed }}
+            # Root in the pod's user namespace, which is an ordinary user on the node. A writable
+            # cgroup also belongs to this user only.
+            runAsUser: 0
+            runAsNonRoot: false
+            seccompProfile:
+              {{- if $w.seccompProfile }}
+              {{- toYaml $w.seccompProfile | nindent 14 }}
+              {{- else if eq $w.sandbox.mode "private" }}
+              # The default profile allows the mounts once SYS_ADMIN is held.
+              type: RuntimeDefault
+              {{- else }}
+              # The default profile refuses pivot_root, which strict needs, and without SYS_ADMIN
+              # also clone3, which starting a job in its cgroup needs.
+              type: Unconfined
+              {{- end }}
+            {{- end }}
+            {{- if $sandboxed }}
+            # The default AppArmor profile refuses every mount, and a masked /proc cannot be
+            # mounted afresh for the job.
+            appArmorProfile:
+              type: Unconfined
+            procMount: Unmasked
+            {{- end }}
+            {{- if eq $w.jobLimits "cgroupOptions" }}
+            cgroupOptions:
+              mountMode: ReadWrite
+            {{- end }}
+          # Both endpoints only say that the process answers, not that it reaches the master.
+          livenessProbe:
+            httpGet: {path: /health, port: metrics}
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            httpGet: {path: /ready, port: metrics}
+            periodSeconds: 10
+          # A worker stops at once when told to, and its jobs die with it. Wait for them first.
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - |
+                    while n=$(wget -qO- http://127.0.0.1:9090/ready 2>/dev/null | sed -n 's/.*"running_jobs":\([0-9]*\).*/\1/p')
+                          [ "${n:-0}" -gt 0 ]; do sleep 5; done
+          resources:
+            {{- $resources := deepCopy $w.resources }}
+            {{- if $w.gpu.enabled }}
+            {{- $_ := set $resources "limits" (merge (dict $w.gpu.resourceName (int $w.gpu.count)) (default (dict) $resources.limits)) }}
+            {{- end }}
+            {{- toYaml $resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/tasch, readOnly: true}
+            - {name: gossip, mountPath: /etc/tasch/gossip, readOnly: true}
+            - {name: tls, mountPath: /etc/tasch/tls, readOnly: true}
+            - {name: data, mountPath: /var/lib/tasch}
+            - {name: tmp, mountPath: /tmp}
+            {{- with $w.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: template
+          configMap:
+            name: {{ $full }}-worker
+        - name: config
+          emptyDir: {sizeLimit: 1Mi}
+        - name: gossip
+          secret:
+            secretName: {{ .Values.gossip.secret.name }}
+            defaultMode: 0440
+            items: [{key: {{ .Values.gossip.secret.key | quote }}, path: gossip.key}]
+        - name: tls
+          secret:
+            secretName: {{ include "tasch.workerTLSSecret" . }}
+            defaultMode: 0440
+        - name: data
+          emptyDir: {sizeLimit: {{ $w.scratchSizeLimit }}}
+        - name: tmp
+          emptyDir: {sizeLimit: 1Gi}
+        {{- with $w.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

@@ -1,0 +1,11 @@
+apiVersion: v2
+name: tasch
+description: Tasch job scheduler - one master and a worker on each selected node
+type: application
+version: 0.11.2
+appVersion: "0.11.2"
+# procMount, appArmorProfile and user namespaces are all on by default from 1.33.
+kubeVersion: ">=1.33.0-0"
+home: https://github.com/deziss/tasch
+sources:
+  - https://github.com/deziss/tasch

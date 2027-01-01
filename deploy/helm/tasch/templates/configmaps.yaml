@@ -1,0 +1,58 @@
+{{- $full := include "tasch.fullname" . -}}
+{{- $ports := dict "gossip" 7946 "grpc" 50051 "metrics" 9090 -}}
+{{- $gossip := dict "key_file" "/etc/tasch/gossip/gossip.key" "profile" .Values.gossip.profile -}}
+{{- $m := .Values.master -}}
+{{- $master := dict
+  "role" "master"
+  "node_name" "tasch-master"
+  "master_addr" (printf "%s-master.%s.svc" $full .Release.Namespace)
+  "ports" $ports
+  "metrics_bind" "0.0.0.0"
+  "max_queue_size" (int $m.maxQueueSize)
+  "max_retries" (int $m.maxRetries)
+  "job_history_days" (int $m.jobHistoryDays)
+  "drain_timeout" (int $m.drainTimeoutSeconds)
+  "tls" (dict "enabled" true "cert_file" "/etc/tasch/tls/tls.crt" "key_file" "/etc/tasch/tls/tls.key")
+  "auth" (dict "enabled" true "principals_file" "/etc/tasch/auth/principals.yaml")
+  "gossip" $gossip -}}
+{{- /* For the CLI inside the master pod, which must verify the master's certificate. */ -}}
+{{- $client := dict
+  "master_addr" (printf "%s-master.%s.svc" $full .Release.Namespace)
+  "ports" $ports
+  "tls" (dict "enabled" true "ca_file" "/etc/tasch/tls/ca.crt") -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $full }}-master
+  labels:
+    {{- include "tasch.labels" (dict "root" . "component" "master") | nindent 4 }}
+data:
+  config.yaml: |
+    {{- merge (deepCopy $m.extraConfig) $master | toYaml | nindent 4 }}
+  client.yaml: |
+    {{- toYaml $client | nindent 4 }}
+{{- if .Values.worker.enabled }}
+{{- $w := .Values.worker }}
+{{- $sandbox := dict "mode" $w.sandbox.mode "network" $w.sandbox.network }}
+{{- with $w.sandbox.writablePaths }}{{- $_ := set $sandbox "writable_paths" . }}{{- end }}
+{{- $worker := dict
+  "role" "worker"
+  "node_name" "__NODE_NAME__"
+  "master_addr" (printf "%s-master-headless.%s.svc" $full .Release.Namespace)
+  "ports" $ports
+  "metrics_bind" "0.0.0.0"
+  "max_concurrent_jobs" (int $w.maxConcurrentJobs)
+  "tls" (dict "enabled" true "cert_file" "/etc/tasch/tls/tls.crt" "key_file" "/etc/tasch/tls/tls.key" "ca_file" "/etc/tasch/tls/ca.crt")
+  "gossip" $gossip
+  "sandbox" $sandbox }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $full }}-worker
+  labels:
+    {{- include "tasch.labels" (dict "root" . "component" "worker") | nindent 4 }}
+data:
+  config.yaml: |
+    {{- merge (deepCopy $w.extraConfig) $worker | toYaml | nindent 4 }}
+{{- end }}

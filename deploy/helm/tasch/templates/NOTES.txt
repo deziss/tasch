@@ -1,0 +1,32 @@
+Tasch {{ .Chart.AppVersion }} is installed: one master{{ if .Values.worker.enabled }} and a worker on each selected node{{ end }}.
+Login, TLS and gossip encryption are on.
+{{ if .Values.worker.enabled }}
+What jobs on these workers can do
+{{- if eq .Values.worker.sandbox.mode "none" }}
+- NO SANDBOX. Jobs share the worker's user, files and processes. A job can read the workers' token
+  and gossip key, and so receive other users' jobs. Give accounts only to people you would give a
+  shell on every worker. README.md says what a sandbox needs in a pod.
+{{- else }}
+- Sandbox "{{ .Values.worker.sandbox.mode }}". For it the worker pod is less restricted: root inside a user
+  namespace with SYS_ADMIN and SETPCAP, AppArmor off{{ if or (eq .Values.worker.sandbox.mode "strict") .Values.worker.jobLimits }}, and a relaxed seccomp profile{{ end }}.
+  It is not privileged. Check that a test job runs; see README.md.
+{{- end }}
+{{- if not .Values.worker.jobLimits }}
+- NO PER-JOB LIMITS. --cpus and --memory only guide placement. The pod's limits are the only bound,
+  the master does not know them, and a job that exceeds the memory limit kills the whole worker.
+{{- end }}
+{{- if not .Values.worker.hostUsers }}
+{{- else }}
+- NO USER NAMESPACE (worker.hostUsers is true).
+{{- end }}
+- Upgrades do not restart workers (updateStrategy OnDelete). Drain a node, then delete its pod.
+{{ end }}
+Reach the cluster from your machine:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "tasch.fullname" . }}-master 50051
+  # with a config naming master_addr: localhost, tls.enabled and tls.ca_file, and your token in
+  # TASCH_AUTH_TOKEN
+  tasch --config client.yaml nodes
+{{- if and .Values.serviceMonitor.enabled .Values.networkPolicy.enabled (not .Values.networkPolicy.metricsFrom) }}
+
+WARNING: the NetworkPolicy lets nothing read /metrics. Set networkPolicy.metricsFrom.
+{{- end }}

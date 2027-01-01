@@ -1,0 +1,6 @@
+worker:
+  image: {repository: registry.example.com/tasch-cuda, tag: "1"}
+  gpu: {enabled: true, count: 2}
+  runtimeClassName: nvidia
+  nodeSelector: {nvidia.com/gpu.present: "true"}
+  tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]

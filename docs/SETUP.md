@@ -221,6 +221,27 @@ The time check is not decoration. A Windows box reporting `Local CMOS Clock` is 
 anything, and clock skew breaks TLS certificate validation and Raft leader election - so a cross-OS
 cluster with one unsynchronised Windows node fails in ways that look like a networking bug.
 
+## Kubernetes
+
+The chart in `deploy/helm/tasch` runs one master and a worker on each selected node, with login, TLS
+and gossip encryption on. Its [README](../deploy/helm/tasch/README.md) has the Secrets to create and,
+**before you let anyone submit jobs**, what a job can do in a worker pod: by default there is no
+sandbox and there are no per-job limits.
+
+```bash
+helm install tasch deploy/helm/tasch -n tasch -f my-values.yaml
+```
+
+To upgrade, take the new chart and run:
+
+```bash
+helm upgrade tasch deploy/helm/tasch -n tasch -f my-values.yaml
+```
+
+This restarts the master, which keeps its jobs. Workers keep the old version until their pods are
+deleted, because that kills running jobs: drain a node with `tasch nodes drain`, delete its worker
+pod, then `tasch nodes uncordon`.
+
 ## Network Ports
 
 | Port | Protocol | Service |

@@ -1,0 +1,4 @@
+worker:
+  allowRelaxedPodSecurity: true
+  jobLimits: cgroupOptions
+  sandbox: {mode: private}

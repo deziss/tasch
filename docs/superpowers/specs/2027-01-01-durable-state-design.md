@@ -50,15 +50,28 @@ Speed did not decide this: the benchmark was limited by the test disk, not by th
 
 ## Release 1: v0.11.2, save before confirming
 
-A small fix to the current storage, for single-master installations.
+A fix within the current storage, for single-master installations.
 
-- Submit, cancel and a worker's result are answered only after `tasch.db` has saved the change.
-- One writer saves everything that is waiting in a single disk write, so many clients share its cost.
-  It always writes a job's latest state, so an older state can no longer overwrite a newer one.
-- If a save fails, the client gets an error saying the outcome is unknown. The master then refuses
-  new work and reports itself not ready until a save succeeds.
-- A job waiting for a retry no longer counts as failed for the jobs that depend on it.
-- The kill test and the disk-fault tests go into CI with this release.
+- **Nothing is confirmed before it is saved.** That covers submit, cancel and worker results, and also
+  answers such as "already cancelled": each waits until that job's current state is on disk.
+- **Unsaved changes have no effect.** An unsaved job is not dispatched, does not release the jobs that
+  depend on it, and is not removed from memory.
+- **Saves are shared.** One writer saves everything waiting in a single disk write, always using each
+  job's latest state. Quota is reserved under the lock and the wait happens outside it; otherwise
+  clusters with partitions or accounts would need one disk write per submission.
+- **All or nothing.** An array, or a gang with its group record, is saved in one transaction.
+- **Dispatches are saved before they are sent.** Today a crash can reuse an attempt number, so two
+  workers can hold the same attempt of one job.
+- **Retries survive a restart.** The retry time is saved with the result. Until it is reached the job
+  counts as waiting, not failed, for the jobs that depend on it, and cancelling it stops the retry.
+- **Dependencies survive a restart.** Today a job meant to run only after a success also runs if its
+  parent failed and the master restarted in between.
+- **When a save fails,** the client is told the outcome is unknown and given the job ID to check.
+  Dispatching and new submissions stop, the master reports itself not ready, and it keeps retrying the
+  save.
+- **`tasch masters export`** writes the state of a stopped master to a file, including one in a
+  multi-master cluster. Release 3 uses it for the upgrade.
+- The kill and disk-fault tests go into CI with this release.
 
 Submitting gets slower by about one disk write.
 
@@ -79,8 +92,13 @@ An unknown or unreadable command stops the master instead of being skipped.
 - a result and its usage, retry time, dead letter, group change and dependants
 - a lost worker and everything it was running
 
+**History.** Finished jobs leave the log's state after 30 minutes, as they leave memory today, and go
+to a separate `history.db` that is saved before the log behind it is deleted. It is kept for 90 days
+by default; today it grows for ever. `0` keeps everything.
+
 **Newly replicated:** usage, dead letters, GPU allocations, retry times, unacknowledged dispatches,
-and per-user environments. **Kept in memory on purpose:** the circuit breaker and live log lines.
+and per-user environments. Workspace records stay in a local file, as workspaces are experimental and
+tied to one machine until they become jobs. **Kept in memory on purpose:** the circuit breaker and live log lines.
 
 **Ordering.** A dispatch is sent to a worker only after it is committed. No scheduler lock is held
 while waiting for a commit, and a slow disk must not make the scheduler look dead. Results carry the
@@ -90,18 +108,32 @@ attempt number, which is checked when the command is applied.
 first job instead of creating another, and the same ID with different content is an error. IDs are
 kept for 24 hours of log time, up to 100,000 of them.
 
-**Job output.** The log keeps the last 256 KiB of a job's output, down from 3 MiB. Large entries
-delay the log for everyone. Full output returns in the next milestone, stored on the worker.
+**Job output.** The log keeps at most 256 KiB of a job's output, and a larger `max_output_bytes` is
+reduced to that with a warning. The default was 3 MiB. Large entries delay the log for everyone.
+Workers keep the first 32 KiB and the last 224 KiB, because errors are usually at the end; today they
+keep only the beginning. Full output returns in the next milestone, stored on the worker.
 
 **Large arrays** are stored as one template plus an index range, not as one entry per task.
 
-**Snapshots.** State is copied under the lock and written outside it. A snapshot is synced, renamed
-into place and its directory synced before any log is deleted.
+**Files.** We use etcd's write-ahead log behind a small interface of our own, with its version pinned,
+because etcd treats it as an internal package. Its snapshot code is not suitable: it writes directly to
+the final file name and makes it readable by others. Ours copies the state under the lock and streams
+it out afterwards, with mode 0600, in this order: write and sync a temporary file, rename it, sync the
+directory, record it in the log, then delete old log files.
 
-**Upgrade.** On first start Tasch reads `tasch.db` without changing it, builds the new state in a
-temporary directory, checks it, and renames it into place. A crash before the rename starts again; a
-crash after it is complete. Going back to v0.11 means using the old `tasch.db`, without any jobs
-submitted since.
+**Log errors.** Any failed write or sync of the log stops the master, since carrying on after a failed
+sync is unsafe. An incomplete last record, normal after a crash, is repaired at start.
+
+**Upgrade.** On first start Tasch opens `tasch.db` read-only, builds the new state and the history in a
+temporary directory, checks them and renames them into place. A crash before the rename starts again.
+Afterwards `tasch.db` is renamed to `tasch.db.v0.11`, so that an older version cannot open it by
+accident.
+
+**Going back** to v0.11 loses everything since the upgrade and would run again any job that was waiting
+or running at that time. The guide will give a procedure that cancels those first.
+
+**Multi-master** configurations are refused by v0.12 with an explanation. Those clusters stay on v0.11
+until v0.13.
 
 ## Release 3: v0.13, several masters
 
@@ -118,7 +150,11 @@ submitted since.
 - **Recovery:** `tasch masters recover` rebuilds from one survivor. It works only with the masters
   stopped, makes a backup, and says what may be lost.
 - **Shutdown** hands leadership over first.
-- **Existing multi-master clusters** need one full stop. One master converts, the others join empty.
+- **Mixed versions:** new kinds of command are used only once every master supports them. Otherwise an
+  upgraded leader would stop the others.
+- **Existing multi-master clusters** need one full stop: export from the most up-to-date v0.11.2
+  master, import into the first v0.13 master, and let the others join empty. A joining master also
+  copies the job history.
 - The "experimental" label goes only when the acceptance tests below pass.
 
 Later releases in the roadmap move up by one number.
@@ -140,7 +176,7 @@ These tests find violations; they cannot prove there are none.
 ## Acceptance
 
 - v0.11.2 and v0.12: 1,000 kill cycles with no confirmed job lost; no job confirmed that a full or
-  failing disk did not save.
+  failing disk did not save; no attempt number used twice; waiting retries and dependencies intact.
 - v0.12: a v0.11 database with 100,000 jobs upgrades, including when killed at each step.
 - v0.13: 1,000 leader kills and partitions with no confirmed job lost, no GPU booked twice and no
   difference between masters; a new leader dispatches within 10 seconds on a healthy disk.
@@ -149,6 +185,16 @@ These tests find violations; they cannot prove there are none.
 
 `master.go` is split into files first, moving code only. Then each item above is its own pull request
 with a test that failed before it.
+
+## Changes users will notice
+
+- Submitting waits for the disk, and can fail with "outcome unknown".
+- Kept job output shrinks from 3 MiB to 256 KiB until the worker stores it.
+- Job history is deleted after 90 days unless configured otherwise.
+- The log needs at least 128 MB of disk, because it reserves space in advance.
+- `tasch jobs failed` no longer works by opening `tasch.db` directly while the master is down.
+- New `etcd_*` metrics appear on `/metrics`.
+- Multi-master stays experimental until v0.13, not v0.12 as the documentation says now.
 
 ## Known risks
 

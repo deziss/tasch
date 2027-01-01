@@ -10,6 +10,7 @@ import (
 	"github.com/deziss/tasch/internal/auth"
 	"github.com/deziss/tasch/internal/config"
 	"github.com/deziss/tasch/internal/ha"
+	"github.com/deziss/tasch/internal/jobindex"
 	"github.com/deziss/tasch/internal/policy"
 	"github.com/deziss/tasch/internal/store"
 	"github.com/deziss/tasch/pkg/matchmaker"
@@ -74,13 +75,14 @@ func newTestMaster(t *testing.T, opts ...testMasterOption) *testMaster {
 	disk := newTestDisk()
 	persist := store.NewWriter(disk.save)
 	t.Cleanup(func() { disk.heal(); _ = persist.Close() })
-	queue.OnJobChange = persist.Job
-	queue.OnGroupChange = persist.Group
+	index := jobindex.New()
+	watchQueue(queue, persist, index)
 
 	draining := &atomic.Bool{}
 	srv := &schedulerServer{
 		queue:           queue,
 		persist:         persist,
+		index:           index,
 		eval:            eval,
 		bus:             bus,
 		fairshare:       fairshare,

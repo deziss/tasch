@@ -212,6 +212,12 @@ type GlobalScheduler struct {
 	// Set both before the scheduler is in use.
 	OnJobChange   func(job *Job)
 	OnGroupChange func(group *JobGroup)
+
+	// Two changes that touch many jobs at once and are not saved one by one. Both are optional and
+	// follow the rules above. OnPriorityChange reports a recalculated fair-share penalty. OnReset
+	// gets all jobs after a replica has loaded a snapshot, and must not keep or change them.
+	OnPriorityChange func(jobID string, priority int)
+	OnReset          func(jobs []*Job)
 }
 
 // NewGlobalScheduler initializes a new Global Scheduler.
@@ -792,6 +798,9 @@ func (gs *GlobalScheduler) ReprioritizeQueued(penaltyFor func(job *Job) int) int
 		if want != job.Priority {
 			job.Priority = want
 			changed++
+			if gs.OnPriorityChange != nil {
+				gs.OnPriorityChange(job.ID, want)
+			}
 		}
 	}
 	if changed > 0 {
@@ -837,6 +846,9 @@ func (gs *GlobalScheduler) Reset(jobs []*Job, groups []*JobGroup) {
 
 	for _, g := range groups {
 		gs.groups[g.GroupID] = g.Copy()
+	}
+	if gs.OnReset != nil {
+		gs.OnReset(jobs)
 	}
 }
 

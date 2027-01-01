@@ -49,6 +49,7 @@ type Page struct {
 	Collapse bool // one row for each array or distributed job
 	Size     int  // 0 for DefaultPageSize; at most MaxPageSize
 	Token    string
+	List     string // tells apart the tokens of different indexes; empty for the main one
 }
 
 const (
@@ -338,7 +339,7 @@ type token struct {
 // are not part of it.
 func fingerprint(f *Filter, p *Page) uint64 {
 	h := fnv.New64a()
-	_, _ = fmt.Fprintf(h, "%d %t %q %q %q %q %q %q %q %q %d %d %d", p.Sort, p.Collapse, f.States, f.Search, f.User,
+	_, _ = fmt.Fprintf(h, "%q %d %t %q %q %q %q %q %q %q %q %d %d %d", p.List, p.Sort, p.Collapse, f.States, f.Search, f.User,
 		f.Partition, f.Node, f.Array, f.Group, f.Accounts, f.SubmittedAfter, f.SubmittedBefore, f.FinishedAfter)
 	return h.Sum64()
 }

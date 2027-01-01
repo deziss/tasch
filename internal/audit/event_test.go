@@ -13,7 +13,7 @@ func TestCleanRemovesLogInjection(t *testing.T) {
 		RequestID: nasty, Targets: []Target{{nasty, nasty}}}.clean()
 	for _, s := range []string{e.Actor, e.Role, e.AuthMethod, e.Source, e.Action, e.Result, e.RequestID,
 		e.Targets[0].Kind, e.Targets[0].ID} {
-		if !utf8.ValidString(s) || strings.ContainsAny(s, "\n\r\x00\x1b\u2028\u202e\ufeff\xff") ||
+		if !utf8.ValidString(s) || strings.ContainsAny(s, "\n\r\x00\x1b\u2028\u202e\ufeff") ||
 			!strings.HasPrefix(s, "a?b??") || !strings.HasSuffix(s, "z") {
 			t.Errorf("not cleaned: %q", s)
 		}

@@ -180,7 +180,7 @@ func (w *writer) lastRecord(name string) (Head, error) {
 	if err != nil {
 		return Head{}, fmt.Errorf("audit log: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		return Head{}, fmt.Errorf("audit log: %w", err)

@@ -44,12 +44,13 @@ type leaderResolver func(ctx context.Context) (pb.SchedulerServiceClient, error)
 // This replaces a ZeroMQ SUB socket that subscribed to everything and filtered by target node on
 // arrival. Besides handing every worker every job's command and environment variables, that
 // design silently dropped any dispatch published while a subscriber was mid-reconnect.
-func watchDispatchWithReconnect(ctx context.Context, resolve leaderResolver, nodeName string, running func() []*pb.RunningJob) <-chan *pb.DispatchMessage {
+func watchDispatchWithReconnect(ctx context.Context, resolve leaderResolver, nodeName string, running func() []*pb.RunningJob, reconnected func()) <-chan *pb.DispatchMessage {
 	ch := make(chan *pb.DispatchMessage, 100)
 
 	go func() {
 		defer close(ch)
 		backoff := time.Second
+		connected := false
 
 		for {
 			if ctx.Err() != nil {
@@ -75,6 +76,10 @@ func watchDispatchWithReconnect(ctx context.Context, resolve leaderResolver, nod
 				continue
 			}
 			backoff = time.Second
+			if connected {
+				reconnected()
+			}
+			connected = true
 
 			for {
 				msg, recvErr := stream.Recv()
@@ -145,6 +150,9 @@ func reportWithRetry(ctx context.Context, resolve leaderResolver, req *pb.Report
 		}
 	}
 }
+
+// rejoinInterval is how often a worker checks that it is still in touch with the master by gossip.
+const rejoinInterval = 30 * time.Second
 
 // StartWorker initializes and runs a worker agent.
 func StartWorker(cfg *config.Config) (cancel func(), err error) {
@@ -253,13 +261,20 @@ func StartWorker(cfg *config.Config) (cancel func(), err error) {
 	masterClient := pb.NewSchedulerServiceClient(grpcConn)
 
 	runs := newJobRuns()
+	rejoin := make(chan struct{}, 1)
 
 	subCtx, cancelSub := context.WithCancel(context.Background())
 
 	// Dispatch arrives over the same authenticated gRPC connection as everything else.
 	// With several masters, follow whichever is currently the leader.
 	resolve := newLeaderResolver(cfg, masterClient, dialOpts)
-	msgCh := watchDispatchWithReconnect(subCtx, resolve, nodeName, runs.snapshot)
+	msgCh := watchDispatchWithReconnect(subCtx, resolve, nodeName, runs.snapshot, func() {
+		select {
+		case rejoin <- struct{}{}:
+		default: // already asked for
+		}
+	})
+	go disc.StayJoined(subCtx, seeds, rejoinInterval, rejoin)
 
 	slog.Info("worker joined cluster", "node", nodeName, "master", masterHost)
 

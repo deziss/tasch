@@ -434,6 +434,13 @@ func (gs *GlobalScheduler) Restore(jobs []*Job) {
 	}
 }
 
+// Errors of jobs that were given up without a report from their worker. AdoptRunning recognises
+// them, also in records and log entries written by earlier versions, so they must not change.
+const (
+	LostWithWorker = "worker node lost"
+	LostInRestart  = "lost when the master restarted; no worker claimed it"
+)
+
 // AdoptRunning restores a job to RUNNING on a node, as reported by a worker after a master
 // restart.
 //
@@ -442,8 +449,8 @@ func (gs *GlobalScheduler) Restore(jobs []*Job) {
 // report its result carrying that token, and a fresh one would make the result look stale and
 // get it discarded.
 //
-// Returns false if the job is unknown or has already reached a terminal state, so a worker
-// reporting stale work cannot resurrect a job a user has since cancelled.
+// Returns false if the job is unknown, or if the claimed attempt is known to have ended, so a
+// worker reporting stale work cannot resurrect a job a user has since cancelled.
 func (gs *GlobalScheduler) AdoptRunning(jobID, workerNode string, attempt int64, startTime time.Time) bool {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
@@ -455,8 +462,18 @@ func (gs *GlobalScheduler) AdoptRunning(jobID, workerNode string, attempt int64,
 	if job.State == StateCancelled || job.State == StateCompleted {
 		return false
 	}
+	// A failure that was only assumed is taken back when the worker turns out to be alive. One
+	// that was reported is final: the worker is merely still waiting to hear that it arrived.
+	if job.State == StateFailed && job.Error != LostWithWorker && job.Error != LostInRestart {
+		return false
+	}
 	// The job has been given to another worker since. Two of them must not run it.
 	if attempt < job.Attempt {
+		return false
+	}
+	// The claimed attempt has failed, and the job waits for its retry. Adopting it would count the
+	// same failure twice.
+	if !job.NotBefore.IsZero() && attempt == job.Attempt {
 		return false
 	}
 	// A job the worker claims must not still be sitting in the queue.
@@ -553,11 +570,12 @@ func (gs *GlobalScheduler) Retry(jobID string, attempt int64, notBefore time.Tim
 }
 
 // RequeueRunningJob transitions a RUNNING job back to QUEUED state and pushes it back onto the heap.
-func (gs *GlobalScheduler) RequeueRunningJob(jobID string) (*Job, bool) {
+// It does so only if the given attempt is the one running; 0 stands for any.
+func (gs *GlobalScheduler) RequeueRunningJob(jobID string, attempt int64) (*Job, bool) {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
 	job, ok := gs.jobs[jobID]
-	if !ok || job.State != StateRunning {
+	if !ok || job.State != StateRunning || (attempt != 0 && job.Attempt != attempt) {
 		return nil, false
 	}
 	job.State = StateQueued

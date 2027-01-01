@@ -172,7 +172,8 @@ func TestLeavingTheQueueEndsTheWait(t *testing.T) {
 	for name, leave := range map[string]func(gs *GlobalScheduler) bool{
 		"cancel": func(gs *GlobalScheduler) bool { _, ok := gs.Cancel("j"); return ok },
 		"fail":   func(gs *GlobalScheduler) bool { _, ok := gs.FailQueued("j", "doomed"); return ok },
-		"adopt":  func(gs *GlobalScheduler) bool { return gs.AdoptRunning("j", "node-1", 1, time.Now()) },
+		// A later attempt than the one that failed.
+		"adopt": func(gs *GlobalScheduler) bool { return gs.AdoptRunning("j", "node-1", 2, time.Now()) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			gs := retryingJob(t, time.Now().Add(time.Hour))

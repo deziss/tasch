@@ -147,10 +147,12 @@ func TestAClaimForAnOldAttemptIsRefused(t *testing.T) {
 	sent := connectWorkers(t, m, "node-a")
 	id := m.submit(t, adminCtx(), &pb.SubmitJobRequest{CelRequirement: "true", Command: "x"})
 	first := m.startJob(t, id, "node-a")
-	m.state.RequeueRunning(id)
+	m.state.RequeueRunning(id, 0)
 	m.startJob(t, id, "node-b")
 
-	m.adoptReportedJobs("node-a", []*pb.RunningJob{{JobId: id, Attempt: first.Attempt}})
+	claims := []*pb.RunningJob{{JobId: id, Attempt: first.Attempt}}
+	m.adoptReportedJobs("node-a", claims)
+	m.stopRefusedJobs("node-a", claims)
 	if j, _ := m.queue.GetJob(id); j.WorkerNode != "node-b" {
 		t.Errorf("the job moved to %s", j.WorkerNode)
 	}
@@ -177,10 +179,10 @@ func TestALostWorkerOnlyFailsWhatItWasRunning(t *testing.T) {
 
 	first, _ := m.queue.GetJob(ids[0])
 	m.report(t, first, false, "exit status 1") // now waiting for its retry
-	m.state.RequeueRunning(ids[1])
+	m.state.RequeueRunning(ids[1], 0)
 	m.startJob(t, ids[1], "node-b") // now running elsewhere
 
-	failLostJobs(m.queue, m.gpuTracker, m.persist, lost)
+	m.failLostJobs(lost)
 	for i, want := range []string{scheduler.StateQueued, scheduler.StateRunning, scheduler.StateFailed} {
 		if j, _ := m.queue.GetJob(ids[i]); j.State != want {
 			t.Errorf("job %d is %s, want %s", i, j.State, want)

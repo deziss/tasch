@@ -208,7 +208,8 @@ func (f *FSM) Apply(entry *raft.Log) interface{} {
 		return DispatchResult{Job: job, OK: true}
 
 	case CmdRequeueRunning:
-		job, ok := f.queue.RequeueRunningJob(cmd.JobID)
+		// Entries from before v0.11.2 name no attempt, which means any.
+		job, ok := f.queue.RequeueRunningJob(cmd.JobID, cmd.Attempt)
 		return DispatchResult{Job: job, OK: ok}
 
 	case CmdRetry:

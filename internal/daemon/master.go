@@ -62,6 +62,11 @@ type schedulerServer struct {
 	draining  *atomic.Bool
 	ctx       context.Context
 
+	// sendMu orders what workers are sent: a dispatch checks that its job should still run, and is
+	// sent, in one step that a stop cannot come between. Never wait for the disk, for the other
+	// masters or for the member list while holding it.
+	sendMu sync.Mutex
+
 	// quotaMu is held from checking a queued limit until the job is queued; see lockQuota.
 	quotaMu sync.Mutex
 
@@ -79,6 +84,7 @@ type schedulerServer struct {
 
 	// Nodes an operator has taken out of scheduling rotation.
 	cordons *ha.Cordons
+
 
 	// Nodes held aside for a window of time.
 	reservations *ha.Reservations
@@ -947,7 +953,7 @@ func (s *schedulerServer) CancelJob(ctx context.Context, req *pb.CancelJobReques
 	}
 	job, ok := s.state.Cancel(req.JobId)
 	if ok {
-		s.stopOnWorker(job)
+		s.stopAttempt(job)
 		s.appendLog(req.JobId, "INFO", "Job cancelled by user")
 	}
 	// Also when there was nothing to cancel: the cancel that did it may not be saved.
@@ -961,22 +967,6 @@ func (s *schedulerServer) CancelJob(ctx context.Context, req *pb.CancelJobReques
 		return &pb.CancelJobResponse{JobId: req.JobId, Status: "NOT_FOUND", Message: "Job not found"}, nil
 	}
 	return &pb.CancelJobResponse{JobId: req.JobId, Status: "CANCELLED", Message: "Cancelled"}, nil
-}
-
-// stopOnWorker releases what a cancelled job held and tells its worker to stop it.
-func (s *schedulerServer) stopOnWorker(job *scheduler.Job) {
-	if job.WorkerNode == "" {
-		return
-	}
-	s.gpuTracker.Release(job.ID)
-	if err := s.bus.Send(job.WorkerNode, &pb.DispatchMessage{
-		JobId: job.ID, Action: "cancel", Attempt: job.Attempt,
-	}); err != nil {
-		// At least make the divergence visible: the job may still run on the worker while its
-		// resources are already released here.
-		logging.Job(job.ID).Error("could not deliver cancel", "node", job.WorkerNode, "error", err)
-		s.appendLog(job.ID, "WARN", fmt.Sprintf("Cancel could not be delivered to %s: %v", job.WorkerNode, err))
-	}
 }
 
 func (s *schedulerServer) GetJobStatus(ctx context.Context, req *pb.GetJobStatusRequest) (*pb.GetJobStatusResponse, error) {
@@ -1252,7 +1242,7 @@ func isRetryable(job *scheduler.Job, errMsg string) bool {
 //
 // Each claimed job is restored to RUNNING on that node and its resources re-booked, so the
 // scheduler stops treating the node as idle. A job the master has since cancelled is not
-// adopted; the worker is told to stop it instead.
+// adopted; see stopRefusedJobs.
 func (s *schedulerServer) adoptReportedJobs(nodeName string, running []*pb.RunningJob) {
 	if len(running) == 0 {
 		return
@@ -1269,16 +1259,7 @@ func (s *schedulerServer) adoptReportedJobs(nodeName string, running []*pb.Runni
 		}
 
 		if !s.state.AdoptRunning(claim.JobId, nodeName, claim.Attempt, startTime) {
-			// The job is gone or already finished as far as the master is concerned. Tell the
-			// worker to stop, rather than leaving an orphan consuming the node indefinitely.
-			rejected++
-			logging.Job(claim.JobId).Warn("worker reported a job the master no longer owns; cancelling",
-				"node", nodeName)
-			if err := s.bus.Send(nodeName, &pb.DispatchMessage{
-				JobId: claim.JobId, Action: "cancel", Attempt: claim.Attempt,
-			}); err != nil {
-				logging.Job(claim.JobId).Error("could not cancel an unrecognised job", "node", nodeName, "error", err)
-			}
+			rejected++ // stopRefusedJobs deals with it once the worker can be reached
 			continue
 		}
 
@@ -1300,6 +1281,33 @@ func (s *schedulerServer) adoptReportedJobs(nodeName string, running []*pb.Runni
 
 	if adopted > 0 || rejected > 0 {
 		slog.Info("reconciled worker jobs", "node", nodeName, "adopted", adopted, "rejected", rejected)
+	}
+}
+
+// stopRefusedJobs tells a worker to stop what it claims to run but should not, rather than leaving
+// an orphan that uses the node indefinitely.
+//
+// It is called once the worker's stream can carry messages. Besides the claims that were refused,
+// that covers jobs which ended just after they were adopted, when a cancel could not reach the worker.
+func (s *schedulerServer) stopRefusedJobs(nodeName string, claims []*pb.RunningJob) {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	for _, claim := range claims {
+		job, ok := s.queue.GetJob(claim.GetJobId())
+		if ok && job.State == scheduler.StateRunning && job.Attempt == claim.Attempt && canonicalNode(job.WorkerNode) == nodeName {
+			continue
+		}
+		// A master that has just taken over may not have caught up, and must not stop a job because
+		// it has yet to hear of it.
+		if s.raftNode != nil && (!ok || (job.Attempt <= claim.GetAttempt() && !scheduler.IsTerminal(job.State))) {
+			continue
+		}
+		logging.Job(claim.GetJobId()).Warn("worker reported a job the master no longer owns; cancelling", "node", nodeName)
+		if err := s.bus.Send(nodeName, &pb.DispatchMessage{
+			JobId: claim.GetJobId(), Action: "cancel", Attempt: claim.GetAttempt(),
+		}); err != nil {
+			logging.Job(claim.GetJobId()).Error("could not cancel an unrecognised job", "node", nodeName, "error", err)
+		}
 	}
 }
 
@@ -1337,15 +1345,16 @@ func reapUnclaimedJobs(srv *schedulerServer, orphaned []string) {
 			continue
 		}
 
-		if job.AwaitingStart && srv.raftNode == nil {
-			srv.state.RequeueRunning(jobID)
-			srv.gpuTracker.Release(jobID)
+		// A gang's ranks start together or not at all, and restoreGroups has given up this gang.
+		if job.AwaitingStart && job.GroupID == "" && srv.raftNode == nil {
+			srv.state.RequeueRunning(jobID, job.Attempt)
+			srv.stopAttempt(job)
 			srv.appendLog(jobID, "WARN", "The master restarted before a worker started this job; requeued")
 			continue
 		}
 
-		srv.state.Complete(jobID, false, "", "lost when the master restarted; no worker claimed it")
-		srv.gpuTracker.Release(jobID)
+		srv.state.Complete(jobID, false, "", scheduler.LostInRestart)
+		srv.stopAttempt(job)
 		srv.appendLog(jobID, "ERROR", "No worker claimed this job after the master restarted")
 		reaped++
 	}
@@ -1432,15 +1441,9 @@ func (s *schedulerServer) CordonNode(ctx context.Context, req *pb.CordonNodeRequ
 	var cancelled int32
 	if req.Drain {
 		for _, job := range s.queue.RunningJobsOnNode(req.NodeName) {
-			if _, ok := s.state.Cancel(job.ID); ok {
+			if job, ok := s.state.Cancel(job.ID); ok {
 				cancelled++
-				s.gpuTracker.Release(job.ID)
-				if err := s.bus.Send(req.NodeName, &pb.DispatchMessage{
-					JobId: job.ID, Action: "cancel", Attempt: job.Attempt,
-				}); err != nil {
-					logging.Job(job.ID).Error("could not deliver drain cancel",
-						"node", req.NodeName, "error", err)
-				}
+				s.stopAttempt(job)
 				s.appendLog(job.ID, "WARN", fmt.Sprintf("Cancelled: node %s drained (%s)", req.NodeName, reason))
 			}
 		}
@@ -1586,6 +1589,7 @@ func (s *schedulerServer) WatchDispatch(req *pb.WatchDispatchRequest, stream pb.
 
 	queue, unsubscribe := s.bus.Subscribe(nodeName)
 	defer unsubscribe()
+	s.stopRefusedJobs(nodeName, req.RunningJobs)
 
 	slog.Info("worker dispatch stream connected", "node", nodeName)
 	defer slog.Info("worker dispatch stream disconnected", "node", nodeName)
@@ -1753,16 +1757,7 @@ func (s *schedulerServer) handleGroupCompletion(groupID, completedJobID string, 
 			}
 			job, jOk := s.state.Cancel(jid)
 			if jOk && job != nil {
-				if job.WorkerNode != "" {
-					s.gpuTracker.Release(job.ID)
-				}
-				if job.WorkerNode != "" {
-					if err := s.bus.Send(job.WorkerNode, &pb.DispatchMessage{
-						JobId: job.ID, Action: "cancel", Attempt: job.Attempt,
-					}); err != nil {
-						logging.Job(job.ID).Error("could not deliver cancel", "node", job.WorkerNode, "error", err)
-					}
-				}
+				s.stopAttempt(job)
 			}
 		}
 		if err := s.state.SetGroupState(groupID, "FAILED"); err != nil {
@@ -2019,7 +2014,7 @@ func dispatchTopJob(srv *schedulerServer, members []*memberlist.Node, adm *admis
 		return false
 	}
 	if !srv.dispatchesSaved() {
-		srv.state.RequeueRunning(job.ID)
+		srv.undoDispatch(job.ID, selectedNode, attempt)
 		return false
 	}
 
@@ -2058,7 +2053,7 @@ func backfillOntoIdleNodes(srv *schedulerServer, members []*memberlist.Node, adm
 			continue
 		}
 		if !srv.dispatchesSaved() {
-			srv.state.RequeueRunning(job.ID)
+			srv.undoDispatch(job.ID, memberName, attempt)
 			return
 		}
 		logging.Job(job.ID).Info("backfilled", "node", memberName)
@@ -2212,12 +2207,29 @@ func tryDispatchGroup(srv *schedulerServer, group *scheduler.JobGroup) {
 	}
 	done()
 
-	if !srv.dispatchesSaved() {
+	saved := srv.dispatchesSaved()
+	// A rank may have been lost meanwhile, which ends the gang.
+	current, ok := srv.queue.GetGroup(group.GroupID)
+	intact := ok && current.State == "RUNNING" && len(ranks) == len(queuedJobs)
+	if !saved || !intact {
 		defer srv.persist.Together()()
 		for _, rank := range ranks {
-			srv.state.RequeueRunning(rank.job.ID)
+			if !srv.undoDispatch(rank.job.ID, rank.node, rank.attempt) {
+				intact = false
+			}
 		}
-		if err := srv.state.SetGroupState(group.GroupID, "PENDING"); err != nil {
+		next := "PENDING"
+		if !intact {
+			next = "FAILED"
+			slog.Warn("gang lost a rank before it started, cancelling the others", "group_id", group.GroupID)
+			for _, id := range group.JobIDs {
+				if job, ok := srv.state.Cancel(id); ok {
+					srv.stopAttempt(job)
+					srv.appendLog(id, "ERROR", "Another rank of this distributed job ended before it started")
+				}
+			}
+		}
+		if err := srv.state.SetGroupState(group.GroupID, next); err != nil {
 			slog.Error("could not replicate group state change", "error", err)
 		}
 		return
@@ -2348,73 +2360,6 @@ func setGPUVisibility(envVars map[string]string, vendor string, devices []int) {
 	}
 }
 
-func dispatchJob(srv *schedulerServer, job *scheduler.Job, nodeName string, attempt int64) {
-	dispatchStart := time.Now()
-	runnable := attempt > 0
-	if !runnable {
-		// Cancelled between leaving the queue and being dispatched. Sending it now would run a
-		// job the user was already told was cancelled.
-		logging.Job(job.ID).Info("no longer runnable, skipping dispatch")
-		return
-	}
-
-	srv.dispatchPendingMu.Lock()
-	srv.dispatchPending[job.ID] = time.Now()
-	srv.dispatchPendingMu.Unlock()
-
-	vendor, totalGPUs := nodeGPUInfo(srv, nodeName)
-
-	// Track resource allocation and learn which physical GPUs this job may use.
-	devices, ok := srv.gpuTracker.Allocate(nodeName, job.ID, job.GPUsRequired, job.CPUsRequired, job.MemoryRequiredMB, totalGPUs)
-	if !ok {
-		// The node filled up between matching and dispatch. Put the job back rather than
-		// sending it to a node that cannot run it.
-		dispatchFailuresTotal.WithLabelValues("no_free_gpus").Inc()
-		logging.Job(job.ID).Warn("node has no free GPUs at dispatch, requeueing", "node", nodeName)
-		srv.appendLog(job.ID, "WARN", fmt.Sprintf("Node %s had no free GPUs at dispatch; requeued", nodeName))
-		srv.dispatchPendingMu.Lock()
-		delete(srv.dispatchPending, job.ID)
-		srv.dispatchPendingMu.Unlock()
-		srv.state.RequeueRunning(job.ID)
-		return
-	}
-
-	envVars := make(map[string]string)
-	for k, v := range job.EnvVars {
-		envVars[k] = v
-	}
-
-	if job.GPUsRequired > 0 {
-		setGPUVisibility(envVars, vendor, devices)
-	}
-
-	if err := srv.bus.Send(nodeName, &pb.DispatchMessage{
-		JobId: job.ID, Command: job.Command, WalltimeSeconds: int32(job.WalltimeSeconds),
-		Action: "execute", EnvVars: envVars, Attempt: attempt,
-		CpusRequired: int32(job.CPUsRequired), MemoryRequiredMb: int32(job.MemoryRequiredMB),
-	}); err != nil {
-		// The worker is gone or wedged. Undo the placement now rather than waiting for the
-		// acknowledgement timeout, so the job goes back to a node that can actually take it.
-		dispatchFailuresTotal.WithLabelValues("undeliverable").Inc()
-		logging.Job(job.ID).Error("could not deliver dispatch", "node", nodeName, "error", err)
-		srv.appendLog(job.ID, "WARN", fmt.Sprintf("Dispatch to %s failed: %v; requeued", nodeName, err))
-		srv.gpuTracker.Release(job.ID)
-		srv.dispatchPendingMu.Lock()
-		delete(srv.dispatchPending, job.ID)
-		srv.dispatchPendingMu.Unlock()
-		srv.state.RequeueRunning(job.ID)
-		return
-	}
-
-	dispatchDuration.Observe(time.Since(dispatchStart).Seconds())
-	if attempt == 1 && !job.SubmitTime.IsZero() {
-		// Only the first attempt measures true queue wait; a retry's wait is not the same thing.
-		queueWaitDuration.Observe(time.Since(job.SubmitTime).Seconds())
-	}
-	srv.appendLog(job.ID, "INFO", fmt.Sprintf("Dispatched to node %s", nodeName))
-	logging.Job(job.ID).Info("dispatched", "node", nodeName, "attempt", attempt)
-}
-
 func walltimeEnforcer(ctx context.Context, srv *schedulerServer) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -2426,17 +2371,13 @@ func walltimeEnforcer(ctx context.Context, srv *schedulerServer) {
 					continue
 				}
 				if time.Now().After(job.StartTime.Add(time.Duration(job.WalltimeSeconds) * time.Second)) {
+					stopped, ok := srv.state.Cancel(job.ID)
+					if !ok {
+						continue // it has just ended, or this master is not the leader
+					}
 					logging.Job(job.ID).Warn("walltime exceeded, killing", "walltime_seconds", job.WalltimeSeconds)
 					walltimeKillsTotal.Inc()
-					srv.state.Cancel(job.ID)
-					if job.WorkerNode != "" {
-						srv.gpuTracker.Release(job.ID)
-					}
-					if err := srv.bus.Send(job.WorkerNode, &pb.DispatchMessage{
-						JobId: job.ID, Action: "cancel", Attempt: job.Attempt,
-					}); err != nil {
-						logging.Job(job.ID).Error("could not deliver walltime cancel", "node", job.WorkerNode, "error", err)
-					}
+					srv.stopAttempt(stopped)
 					srv.appendLog(job.ID, "WARN", fmt.Sprintf("Walltime exceeded (%ds)", job.WalltimeSeconds))
 				}
 			}
@@ -2472,10 +2413,9 @@ func dispatchTimeoutEnforcer(ctx context.Context, srv *schedulerServer) {
 				}
 				logging.Job(jobID).Warn("dispatch was never acknowledged, re-queueing")
 				srv.appendLog(jobID, "WARN", "Dispatch handshake timed out, re-queueing")
-				if _, requeued := srv.state.RequeueRunning(jobID); requeued {
-					if job.WorkerNode != "" {
-						srv.gpuTracker.Release(job.ID)
-					}
+				if _, requeued := srv.state.RequeueRunning(jobID, job.Attempt); requeued {
+					// It may have arrived after all, so the worker is told to stop it.
+					srv.stopAttempt(job)
 				}
 			}
 		case <-ctx.Done():
@@ -2587,23 +2527,6 @@ func restoreGroups(queue *scheduler.GlobalScheduler, groups []*scheduler.JobGrou
 			}
 		}
 		queue.RegisterGroup(g)
-	}
-}
-
-// failLostJobs fails the jobs a worker was running when it left the cluster.
-func failLostJobs(queue *scheduler.GlobalScheduler, gt *gpuTracker, persist *store.Writer, jobs []*scheduler.Job) {
-	defer persist.Together()()
-	for _, job := range jobs {
-		// By now the job may have ended, be waiting for a retry, or run on another worker.
-		if !queue.FailAttempt(job.ID, job.Attempt, "worker node lost") {
-			continue
-		}
-		gt.Release(job.ID)
-		if job.GroupID != "" {
-			if group, ok := queue.GetGroup(job.GroupID); ok && group.State == "RUNNING" {
-				queue.SetGroupState(job.GroupID, "FAILED")
-			}
-		}
 	}
 }
 
@@ -2722,15 +2645,22 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 
 	gt := newGPUTracker()
 
+	// The hook may be called as soon as gossip starts, which is before the server exists. Whatever
+	// runs then is left from an earlier master, and reapUnclaimedJobs takes care of it.
+	var started atomic.Pointer[schedulerServer]
 	hooks := &discovery.EventHooks{
 		OnLeave: func(nodeName string) {
+			srv := started.Load()
+			if srv == nil {
+				return
+			}
 			jobs := queue.RunningJobsOnNode(nodeName)
 			if len(jobs) == 0 {
 				return
 			}
 			workerLostTotal.Inc()
 			slog.Warn("worker left the cluster, failing its jobs", "node", nodeName, "jobs", len(jobs))
-			failLostJobs(queue, gt, persist, jobs)
+			srv.failLostJobs(jobs)
 		},
 	}
 
@@ -2787,6 +2717,7 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 		adopted: make(map[string]bool),
 		ctx:     shutdownCtx,
 	}
+	started.Store(srv)
 
 	if len(cfg.Partitions) > 0 || len(cfg.Accounts) > 0 {
 		slog.Info("scheduling policy active",

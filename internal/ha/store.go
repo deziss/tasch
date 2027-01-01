@@ -24,7 +24,7 @@ type Store interface {
 	Complete(jobID string, success bool, output, errMsg string)
 	Cancel(jobID string) (*scheduler.Job, bool)
 	Requeue(jobID string, incrementRetry bool) (*scheduler.Job, error)
-	RequeueRunning(jobID string) (*scheduler.Job, bool)
+	RequeueRunning(jobID string, attempt int64) (*scheduler.Job, bool)
 	// Retry puts a failed attempt back in the queue, to start no earlier than notBefore. It
 	// reports false if that attempt is no longer the one running.
 	Retry(jobID string, attempt int64, notBefore time.Time, output, errMsg string) (*scheduler.Job, bool)
@@ -87,8 +87,8 @@ func (d *Direct) Requeue(jobID string, incrementRetry bool) (*scheduler.Job, err
 	return d.queue.Requeue(jobID, incrementRetry)
 }
 
-func (d *Direct) RequeueRunning(jobID string) (*scheduler.Job, bool) {
-	return d.queue.RequeueRunningJob(jobID)
+func (d *Direct) RequeueRunning(jobID string, attempt int64) (*scheduler.Job, bool) {
+	return d.queue.RequeueRunningJob(jobID, attempt)
 }
 
 func (d *Direct) Retry(jobID string, attempt int64, notBefore time.Time, output, errMsg string) (*scheduler.Job, bool) {
@@ -224,8 +224,8 @@ func (r *Replicated) Requeue(jobID string, incrementRetry bool) (*scheduler.Job,
 	return result.Job, nil
 }
 
-func (r *Replicated) RequeueRunning(jobID string) (*scheduler.Job, bool) {
-	res, err := r.node.Apply(&Command{Type: CmdRequeueRunning, JobID: jobID})
+func (r *Replicated) RequeueRunning(jobID string, attempt int64) (*scheduler.Job, bool) {
+	res, err := r.node.Apply(&Command{Type: CmdRequeueRunning, JobID: jobID, Attempt: attempt})
 	if err != nil {
 		return nil, false
 	}

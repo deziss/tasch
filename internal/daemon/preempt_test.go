@@ -199,7 +199,7 @@ func TestResultForARequeuedJobIsIgnored(t *testing.T) {
 	job, _ := srv.queue.GetJob("victim")
 
 	// Preemption puts it back in the queue, keeping its attempt.
-	if _, ok := srv.state.RequeueRunning("victim"); !ok {
+	if _, ok := srv.state.RequeueRunning("victim", job.Attempt); !ok {
 		t.Fatal("RequeueRunning failed")
 	}
 

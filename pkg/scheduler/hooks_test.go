@@ -33,7 +33,7 @@ func TestHooksRunUnderTheSchedulerLock(t *testing.T) {
 		{"Cancel running", running, func(gs *GlobalScheduler) { gs.Cancel("j") }, 1},
 		{"FailQueued", queued, func(gs *GlobalScheduler) { gs.FailQueued("j", "doomed") }, 1},
 		{"Requeue", running, func(gs *GlobalScheduler) { _, _ = gs.Requeue("j", true) }, 1},
-		{"RequeueRunningJob", running, func(gs *GlobalScheduler) { gs.RequeueRunningJob("j") }, 1},
+		{"RequeueRunningJob", running, func(gs *GlobalScheduler) { gs.RequeueRunningJob("j", 0) }, 1},
 		{"AdoptRunning", queued, func(gs *GlobalScheduler) { gs.AdoptRunning("j", "n", 1, time.Now()) }, 1},
 		{"RegisterGroup", nil, func(gs *GlobalScheduler) { gs.RegisterGroup(&JobGroup{GroupID: "g"}) }, 1},
 		{"SetGroupState", func(gs *GlobalScheduler) { gs.RegisterGroup(&JobGroup{GroupID: "g"}) },
@@ -103,7 +103,7 @@ func TestHookOrderMatchesChangeOrder(t *testing.T) {
 			},
 			func() { gs.Cancel(id) },
 			func() { gs.MarkCompleted(id, false, "", "boom") },
-			func() { gs.RequeueRunningJob(id) },
+			func() { gs.RequeueRunningJob(id, 0) },
 		} {
 			wg.Add(1)
 			go func() {

@@ -6,7 +6,6 @@ import (
 	"sort"
 	"time"
 
-	pb "github.com/deziss/tasch/api/v1"
 	"github.com/deziss/tasch/internal/config"
 	"github.com/deziss/tasch/internal/logging"
 	"github.com/deziss/tasch/pkg/scheduler"
@@ -191,23 +190,35 @@ func fits(job *scheduler.Job, free capacity) bool {
 }
 
 // evict requeues the chosen jobs and tells their workers to stop.
+//
+// The requeue is saved first. If the master crashed after the stop but before the save, the worker
+// would report the job as cancelled, and the restarted master would take that as its end.
 func evict(srv *schedulerServer, incoming *scheduler.Job, victims []victim) {
+	done := srv.persist.Together()
+	var evicted []victim
 	for _, v := range victims {
 		// Requeue rather than cancel: the job goes back at its own priority with its retry
 		// budget intact, so preemption delays work instead of destroying it.
-		requeued, ok := srv.state.RequeueRunning(v.job.ID)
-		if !ok || requeued == nil {
-			continue
+		if _, ok := srv.state.RequeueRunning(v.job.ID, v.job.Attempt); ok {
+			evicted = append(evicted, v)
 		}
-		srv.gpuTracker.Release(v.job.ID)
+	}
+	done()
 
-		if err := srv.bus.Send(v.node, &pb.DispatchMessage{
-			JobId: v.job.ID, Action: "cancel", Attempt: v.job.Attempt,
-		}); err != nil {
-			logging.Job(v.job.ID).Error("could not deliver preemption stop",
-				"node", v.node, "error", err)
+	if !srv.dispatchesSaved() {
+		// Nobody has stopped the jobs yet, so they simply go on running.
+		for _, v := range evicted {
+			if !srv.state.AdoptRunning(v.job.ID, v.node, v.job.Attempt, v.job.StartTime) {
+				srv.stopAttempt(v.job) // cancelled meanwhile
+			}
 		}
+		return
+	}
 
+	for _, v := range evicted {
+		if !srv.stopAttempt(v.job) {
+			continue // its worker reconnected meanwhile and claimed it back
+		}
 		preemptionsTotal.Inc()
 		reason := fmt.Sprintf("Preempted on %s to make room for %s (priority %d vs %d)",
 			v.node, incoming.ID, incoming.Priority, v.job.Priority)

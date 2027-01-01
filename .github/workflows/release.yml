@@ -134,7 +134,7 @@ jobs:
           find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
           cat SHA256SUMS
 
-      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Keyless signing: the signature is bound to this workflow's identity, so a downloader can
       # verify the artifacts were produced by this repository's release job and not substituted.

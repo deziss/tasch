@@ -8,6 +8,7 @@ BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 BINARY_DIR := bin
 DIST_DIR := dist
 MODULE := github.com/deziss/tasch
+PKG_ARCHES := amd64 arm64
 
 # -trimpath keeps absolute build paths out of the binary; -s -w strips symbols. Both the
 # Makefile and build.sh use these, so `make build` and a release build produce the same artifact
@@ -18,7 +19,7 @@ LDFLAGS := -s -w \
 	-X '$(MODULE)/internal/version.BuildDate=$(BUILD_DATE)'
 GOFLAGS := -trimpath
 
-.PHONY: all build build-all clean proto test test-race test-windows lint vet fmt fmt-check vulncheck verify run-test package deb rpm checksums version
+.PHONY: all build build-all clean proto test test-race test-windows lint vet fmt fmt-check vulncheck verify run-test package pkg-bin deb rpm checksums version
 
 all: verify build
 
@@ -94,18 +95,21 @@ proto:
 
 package: deb rpm checksums
 
-deb: build
-	@echo "Packaging DEB..."
-	mkdir -p $(DIST_DIR)
-	VERSION=$(VERSION) nfpm package --config nfpm.yaml --target $(DIST_DIR)/ --packager deb
+# One Linux binary per packaged architecture, whatever the host is.
+pkg-bin:
+	@for arch in $(PKG_ARCHES); do \
+		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build $(GOFLAGS) -ldflags="$(LDFLAGS)" \
+			-o $(BINARY_DIR)/linux-$$arch/tasch ./cmd/tasch || exit 1; \
+	done
 
-rpm: build
-	@echo "Packaging RPM..."
-	mkdir -p $(DIST_DIR)
-	VERSION=$(VERSION) nfpm package --config nfpm.yaml --target $(DIST_DIR)/ --packager rpm
+deb rpm: pkg-bin
+	@mkdir -p $(DIST_DIR)
+	@for arch in $(PKG_ARCHES); do \
+		VERSION=$(VERSION) ARCH=$$arch nfpm package --config nfpm.yaml --target $(DIST_DIR)/ --packager $@ || exit 1; \
+	done
 
 # Publish these alongside the artifacts. Without them a downloader has no way to tell whether
 # the binary they are about to run on every node is the one that was built here.
 checksums:
-	@cd $(DIST_DIR) && sha256sum * > SHA256SUMS 2>/dev/null || true
+	@cd $(DIST_DIR) && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs -r sha256sum > SHA256SUMS
 	@echo "Wrote $(DIST_DIR)/SHA256SUMS"

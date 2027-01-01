@@ -1,5 +1,6 @@
 name: "tasch"
-arch: "amd64"
+# Set by the Makefile, which packages each architecture in turn.
+arch: "${ARCH}"
 platform: "linux"
 version: "${VERSION}"
 section: "default"
@@ -11,8 +12,9 @@ homepage: "https://github.com/deziss/tasch"
 license: "AGPL-3.0-or-later"
 
 contents:
-  - src: "bin/tasch"
+  - src: "bin/linux-${ARCH}/tasch"
     dst: "/usr/bin/tasch"
+    expand: true
   - src: "packaging/tasch.service"
     dst: "/usr/lib/systemd/system/tasch.service"
   - src: "configs/config.default.yaml"

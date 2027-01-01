@@ -1,6 +1,7 @@
 package ha
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -150,7 +151,15 @@ func (n *Node) bootstrap() error {
 	}
 
 	slog.Info("bootstrapping replicated cluster", "voters", len(servers))
-	if err := n.raft.BootstrapCluster(raft.Configuration{Servers: servers}).Error(); err != nil {
+	return n.bootstrapWith(servers)
+}
+
+func (n *Node) bootstrapWith(servers []raft.Server) error {
+	err := n.raft.BootstrapCluster(raft.Configuration{Servers: servers}).Error()
+	if errors.Is(err, raft.ErrCantBootstrap) {
+		return nil // the leader reached this node first, so it already has the cluster's state
+	}
+	if err != nil {
 		return fmt.Errorf("bootstrap cluster: %w", err)
 	}
 	return nil

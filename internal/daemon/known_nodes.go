@@ -171,9 +171,8 @@ func (s *schedulerServer) ForgetNode(ctx context.Context, req *pb.ForgetNodeRequ
 	if name == "" {
 		return nil, status.Error(codes.InvalidArgument, "node_name is required")
 	}
-	if !s.state.IsLeader() {
-		return nil, status.Errorf(codes.FailedPrecondition,
-			"this master is not the leader; retry against %s", s.state.LeaderHint())
+	if err := s.requireLeader(); err != nil {
+		return nil, err
 	}
 
 	k := &s.known

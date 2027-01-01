@@ -46,10 +46,10 @@ chmod +x build.sh && ./build.sh
 Download the latest release from GitHub and install via your package manager:
 ```bash
 # Debian/Ubuntu
-sudo dpkg -i tasch_0.10.0_amd64.deb
+sudo dpkg -i tasch_0.11.0_amd64.deb
 
 # RHEL/CentOS/Fedora
-sudo rpm -i tasch-0.10.0-1.x86_64.rpm
+sudo rpm -i tasch-0.11.0-1.x86_64.rpm
 ```
 After installation, the binary is at `/usr/bin/tasch`, and the configuration is at `/etc/tasch/config.yaml`.
 
@@ -285,6 +285,37 @@ Override with `--config <path>` or `TASCH_*` env vars.
 | `/health` | 9090 | Liveness — 503 if the scheduling loop has stalled |
 | `/ready` | 9090 | Readiness (members, queue depth, drain status) |
 | `/metrics` | 9090 | Prometheus metrics |
+
+## MCP endpoint
+
+The master can serve a Model Context Protocol endpoint at `POST /mcp` on the HTTP API, for agent hosts that authenticate with an API key. It is off unless all of these are set:
+
+```yaml
+auth:
+  enabled: true
+  principals:
+    - { name: agent, token: "<a long random token>", role: user }   # user sees its own jobs
+api:
+  enabled: true
+  bind: 127.0.0.1:8080     # the default; see the TLS note below
+  tls: true                # only with main TLS settings; otherwise keep bind on loopback
+  mcp: true
+  mcp_writes: false        # true adds cancel_job; the endpoint never submits jobs
+```
+
+Connect with an MCP client over Streamable HTTP, using `http://127.0.0.1:8080/mcp` (or `https://` with TLS) and `Authorization: Bearer <token>`. Or check it by hand:
+
+```bash
+curl -s http://127.0.0.1:8080/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+Tools: `cluster_status`, `list_nodes`, `list_jobs`, `get_job`, `tail_job_logs`, `list_reservations`, and `cancel_job` when `mcp_writes` is on. Users see only their own jobs, as they do over gRPC; admins see all. Worker-role tokens cannot use the endpoint. Log lines from `tail_job_logs` are job output and are marked untrusted. Passwords and tokens in a recognisable form (`--token x`, `API_KEY=x`, `user:password@host`) are hidden in commands and log lines; one in another form, such as `mysql -pSECRET`, is not. There is no submit tool: submitting runs a command of the caller's choice on a worker, so it stays on the gRPC and Connect APIs.
+
+The bearer token travels in every request. The endpoint shares the HTTP API listener, which is plain HTTP unless `api.tls` is set, so bind it to loopback or put it behind a TLS-terminating proxy before it is reachable from a network. The metrics and health port is not used for MCP: it binds every interface by default and has no authentication.
 
 ## Project Structure
 

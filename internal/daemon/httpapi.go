@@ -55,6 +55,19 @@ func startHTTPAPI(srv *schedulerServer, cfg *config.Config, authn *auth.Authenti
 		registerWorkspaceRoutes(mux, wsMgr, authn)
 	}
 
+	// The MCP endpoint rides on this listener, not on the metrics port: that one
+	// binds every interface by default, speaks plain HTTP and has no auth. It is
+	// served only when authentication is on, because with auth off the whole API is
+	// anonymous and an MCP endpoint would be too.
+	switch {
+	case mcpEnabled(cfg, authn):
+		mux.Handle("/mcp", newMCPHandler(srv, authn, cfg.API.MCPWrites))
+		slog.Info("mcp endpoint enabled", "path", "/mcp", "addr", cfg.API.Bind,
+			"tls", cfg.API.TLS && cfg.TLS.Enabled, "writes", cfg.API.MCPWrites)
+	case cfg.API.MCP:
+		slog.Warn("api.mcp is set but authentication is disabled, so /mcp is not served; set auth.enabled")
+	}
+
 	root := withCORS(cfg.API.CORSOrigins, mux)
 
 	// Serve HTTP/2 without TLS as well as HTTP/1.1, so the endpoint answers gRPC and gRPC-Web

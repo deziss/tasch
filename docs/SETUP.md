@@ -33,10 +33,10 @@ On Windows, `.\build.ps1` produces the same artifacts with the same flags (`-Ski
 ### From Package (.deb / .rpm)
 ```bash
 # Debian/Ubuntu
-sudo dpkg -i tasch_0.10.0_amd64.deb
+sudo dpkg -i tasch_0.11.0_amd64.deb
 
 # RHEL/CentOS/Fedora
-sudo rpm -i tasch-0.10.0-1.x86_64.rpm
+sudo rpm -i tasch-0.11.0-1.x86_64.rpm
 ```
 Binary at `/usr/bin/tasch`, config at `/etc/tasch/config.yaml`.
 

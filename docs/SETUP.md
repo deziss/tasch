@@ -33,10 +33,10 @@ On Windows, `.\build.ps1` produces the same artifacts with the same flags (`-Ski
 ### From Package (.deb / .rpm)
 ```bash
 # Debian/Ubuntu
-sudo dpkg -i tasch_0.11.0_amd64.deb
+sudo dpkg -i tasch_0.11.1_amd64.deb
 
 # RHEL/CentOS/Fedora
-sudo rpm -i tasch-0.11.0-1.x86_64.rpm
+sudo rpm -i tasch-0.11.1-1.x86_64.rpm
 ```
 Binary at `/usr/bin/tasch`, config at `/etc/tasch/config.yaml`.
 
@@ -572,10 +572,11 @@ sandbox:
   hostname: tasch-job
 
   # strict only: what to map in from the host
-  readonly_paths: [/usr, /bin, /sbin, /lib, /lib64, /etc, /opt]
+  # Replaces the defaults: /usr, /bin, /sbin, /lib, /lib64, /opt and selected files in /etc.
+  # readonly_paths: [/usr, /bin, /lib, /lib64, /etc/passwd, /etc/ssl/certs]
   writable_paths: [/mnt/datasets, /mnt/model-cache]
 
-  # private only: extra paths to hide
+  # extra paths to hide, in both modes
   masked_paths: [/home/shared]
 ```
 
@@ -603,6 +604,15 @@ Two behaviours worth knowing before you turn this on:
 - **GPU device nodes follow the pinning.** `strict` builds its own `/dev`, so `/dev/nvidia*`,
   `/dev/dri` and `/dev/kfd` are mapped in only for jobs the master pinned devices to. Set
   `sandbox.gpu_devices: false` to withhold them entirely.
+
+Whether or not there is a sandbox, a job does not inherit the worker's environment. It gets a short
+list of harmless variables (`PATH`, `HOME`, `USER`, `SHELL`, locale, time zone and temporary
+directory) plus its own. Name any others it needs in the worker's config; `TASCH_*` variables
+cannot be passed:
+
+```yaml
+pass_env: [HTTP_PROXY, HTTPS_PROXY, NO_PROXY, LD_LIBRARY_PATH]
+```
 
 `sandbox.network: none` puts the job in an empty network namespace with only loopback, which
 stops it reaching the cluster's own ports — and also stops it fetching packages or datasets, and
@@ -668,7 +678,7 @@ curl http://localhost:9090/ready
 
 **Queue full** — Max 10,000 jobs by default. Increase `max_queue_size` in config or wait for jobs to complete.
 
-**Unacknowledged dispatch warning** — If a worker receives a job but doesn't acknowledge within 10s, the master re-queues it. Check worker connectivity to the master's metrics port.
+**Unacknowledged dispatch warning** — If a worker receives a job but doesn't acknowledge within 10s, the master re-queues it. Check the worker's connection to the master's gRPC port.
 
 ## High Availability
 

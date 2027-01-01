@@ -3,10 +3,9 @@
 ## Current status: alpha
 
 Tasch's core function is "accept a command string over the network and run it in a shell on
-other machines." Authentication, transport encryption, per-job resource limits and per-job
-isolation all exist as of v0.9.0 — but **all of them are off by default**, so a cluster that has
-not been configured is exactly as open as one running the previous release. Read this before
-deploying.
+other machines." Authentication, transport encryption and per-job isolation exist, but **all of
+them are off by default**: a cluster nobody has configured is open to anyone who can reach it.
+Read this before deploying.
 
 ## What is exposed
 
@@ -14,7 +13,10 @@ deploying.
 |------|---------|-----------|----------------|
 | 50051 | gRPC — submit, cancel, list, logs, dispatch | optional TLS / mTLS | token, off by default |
 | 7946 | memberlist gossip — cluster membership | optional, off by default | shared key, off by default |
-| 9090 | HTTP — `/metrics`, `/health`, `/ready` | **none** | read-only |
+| 9090 | HTTP — `/metrics`, `/health`, `/ready` | **none** | none; read-only |
+| 8080 | HTTP API, MCP and workspaces — only if `api.enabled` or `workspace.enabled`; loopback by default | optional TLS (`api.tls`) | the same tokens as gRPC |
+| 8300 | Raft between masters — only with several masters | **none** | **none** |
+| 8888–8988, 8443–8543 | JupyterLab and VS Code — only if `workspace.enabled`; bound to `workspace.host_address`, loopback by default | **none** | generated token per workspace |
 
 ### Consequences you should assume are true
 
@@ -23,19 +25,26 @@ deploying.
   authentication on.
 - **No filesystem isolation with `sandbox.mode: none`**, which is the default. A job runs as
   the service account, shares that account's filesystem and network, and can read anything the
-  account can — including Tasch's own auth token, TLS key and job database. CPU, memory and
-  process limits are enforced regardless, but confinement is not isolation. **With the sandbox
+  account can — including Tasch's config file, TLS key and job database. CPU, memory and process
+  limits apply only where the worker has a delegated cgroup (see "What is enforced"), and
+  confinement is not isolation. **With the sandbox
   off, treat the ability to submit a job as equivalent to a shell on every worker.** Turning
   `sandbox.mode` on is what changes this; see "What is isolated" below.
 - **Job tampering, with auth off.** `CancelJob`, `GetJobStatus`, and `StreamLogs` take a job
   ID, and `ReportResult` is accepted from anyone, so results and resource accounting can be
-  forged. With auth on, these are ownership-checked and results carry a fencing token.
+  forged. With auth on, the first three are limited to the job's owner and administrators, and
+  only `worker` and `admin` tokens may receive dispatches or report results. Worker tokens are not
+  tied to one node, so a stolen worker token can act as any worker.
+- **Several masters.** Raft traffic is unencrypted and unauthenticated. Anyone who can reach port
+  8300 can read or rewrite cluster state. This mode is experimental; keep the port private.
+- **Workspaces.** Access to Docker amounts to root on the master. They are experimental and off by
+  default; see [docs/WORKSPACE_LIFECYCLE.md](docs/WORKSPACE_LIFECYCLE.md).
 - **Cluster join, without a gossip key.** Any host can join, advertise fabricated resources,
   and be selected as a dispatch target.
 - **Secrets at rest.** Job environment variables are stored in BoltDB as plaintext JSON. With
   the sandbox off, every job runs as the `tasch` user that owns that file, so any submitted job
-  can read every other job's stored secrets. `sandbox.mode: private` masks the state directory
-  and `strict` never maps it in, which closes this — but the file itself is still plaintext, so
+  can read every other job's stored secrets. Both sandbox modes hide the state directory and the
+  files holding Tasch's own credentials, which closes this — but the file itself is still plaintext, so
   anyone with shell access to the node reads it.
 
 ## What is enforced
@@ -66,7 +75,7 @@ silently change what already-running workloads can reach — so this is opt-in.
 |---|---|---|
 | `none` | none | everything the service account can reach |
 | `private` | mount, PID, IPC, UTS | the host's, but with its own `/tmp` and `/dev/shm`, and with the account's home, `/etc/tasch`, `/var/lib/tasch` and `/sys/fs/cgroup` masked |
-| `strict` | mount, PID, IPC, UTS (+ network if `sandbox.network: none`) | only `sandbox.readonly_paths` (read-only), `sandbox.writable_paths`, a minimal `/dev`, a private `/proc`, and its own writable `/workspace` |
+| `strict` | mount, PID, IPC, UTS (+ network if `sandbox.network: none`) | only `sandbox.readonly_paths` (read-only; by default the system directories and the few `/etc` files a shell, DNS and TLS need), `sandbox.writable_paths`, a minimal `/dev`, a private `/proc`, and its own writable `/workspace` |
 
 Both modes run the job as PID 1's child in a fresh PID namespace, so it cannot see or signal
 another job's processes, and when the job's supervisor exits the kernel destroys the namespace —
@@ -82,6 +91,10 @@ the namespace it holds exactly the privileges the service account always had. Jo
 
 If isolation is configured and cannot be set up, the job is **failed, not run**. A cluster told
 to sandbox its work must not quietly stop doing so.
+
+In every mode, including `none`, a job's environment holds only a short list of harmless variables
+from the worker (`PATH`, `HOME`, locale and the like), those named in `pass_env`, and its own. The
+worker's `TASCH_*` variables, which can include its token, are never passed on.
 
 ### What this does not give you
 
@@ -107,7 +120,7 @@ subnet, or a lab VLAN.
 Turn on `auth.enabled`, `gossip.encryption_key`, and `tls.enabled`. `tasch config validate`
 reports which of these are missing.
 
-- Firewall ports 50051, 7946, and 9090 to known cluster hosts only. Never expose them
+- Firewall ports 50051, 7946, 9090 and, with several masters, 8300 to known cluster hosts only. Never expose them
   to a shared network, a VPN with untrusted peers, or the internet.
 - Set `sandbox.mode`. `private` is the cheapest setting that stops jobs reading each other's
   files and Tasch's own credentials; `strict` is what to use if the submitters do not fully
@@ -115,8 +128,10 @@ reports which of these are missing.
   treat a strict sandbox as a boundary against a determined attacker.
 - Prefer not to pass long-lived credentials via `--env`. If you must, scope them tightly and
   rotate them, and assume every node has seen them.
-- Enabling `tls.enabled` encrypts the gRPC leg only. It authenticates nothing, and the
-  `tasch` CLI cannot currently connect to a TLS-enabled master.
+- `tls.enabled` covers gRPC, and the HTTP API if `api.tls` is also set; gossip has its own key.
+  Setting `tls.ca_file` on the master makes it require client certificates. Workers can present
+  one. The `tasch` CLI cannot yet, so it can use a TLS master only if that master does not require
+  them.
 
 ## Planned
 

@@ -7,7 +7,6 @@ drain_timeout: 60
 ports:
   gossip: 7946
   grpc: 50051
-  zmq: 5555
   metrics: 9090
 tls:
   enabled: false

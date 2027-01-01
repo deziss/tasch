@@ -46,10 +46,10 @@ chmod +x build.sh && ./build.sh
 Download the latest release from GitHub and install via your package manager:
 ```bash
 # Debian/Ubuntu
-sudo dpkg -i tasch_0.11.0_amd64.deb
+sudo dpkg -i tasch_0.11.1_amd64.deb
 
 # RHEL/CentOS/Fedora
-sudo rpm -i tasch-0.11.0-1.x86_64.rpm
+sudo rpm -i tasch-0.11.1-1.x86_64.rpm
 ```
 After installation, the binary is at `/usr/bin/tasch`, and the configuration is at `/etc/tasch/config.yaml`.
 

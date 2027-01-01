@@ -20,7 +20,7 @@
 | `DeleteReservation` | Delete an existing reservation |
 | `ListReservations` | List reservations |
 | `AcknowledgeStart` | Worker confirms job start (authenticated) |
-| `WatchDispatch` | Stream dispatches to a worker (replaces ZeroMQ) |
+| `WatchDispatch` | Stream dispatches to a worker (internal) |
 
 ### SubmitJob
 
@@ -64,20 +64,12 @@ States: `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`, `NOT_FOUND`.
 
 ---
 
-## ZeroMQ Dispatch Payload
+## Dispatch Message
 
-```go
-type DispatchPayload struct {
-    TargetNode      string            `json:"target_node"`
-    JobID           string            `json:"job_id"`
-    Command         string            `json:"command"`
-    WalltimeSeconds int               `json:"walltime_seconds"`
-    Action          string            `json:"action"`            // "execute" or "cancel"
-    EnvVars         map[string]string `json:"env_vars,omitempty"`
-}
-```
+Workers receive their jobs over `WatchDispatch`, as a `DispatchMessage`. Each worker is sent only
+its own jobs. The fields are defined in [`scheduler.proto`](../api/v1/scheduler.proto).
 
-`EnvVars` includes both user-specified env vars and the auto-injected GPU visibility variable (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ONEAPI_DEVICE_SELECTOR`, or `METAL_DEVICE_INDEX`) based on the worker's GPU vendor.
+`env_vars` includes both user-specified env vars and the auto-injected GPU visibility variable (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `ONEAPI_DEVICE_SELECTOR`, or `METAL_DEVICE_INDEX`) based on the worker's GPU vendor.
 
 ---
 
@@ -85,7 +77,7 @@ type DispatchPayload struct {
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/health` | GET | Liveness (200 always) |
+| `/health` | GET | Liveness (503 if the scheduling loop has stalled) |
 | `/ready` | GET | Readiness (members, queue_depth, draining) |
 | `/metrics` | GET | Prometheus metrics |
 

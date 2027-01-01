@@ -249,7 +249,7 @@ pkg/
   scheduler/                   # Min-heap, Job/JobGroup, hooks, fairshare
   matchmaker/                  # Google CEL evaluator
   discovery/                   # Memberlist + EventHooks
-  messaging/                   # ZeroMQ PUB/SUB
+  workspace/                   # Experimental container workspaces
 ```
 
 ## Master Restart

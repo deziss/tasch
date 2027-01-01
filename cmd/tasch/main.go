@@ -119,7 +119,7 @@ func setupCmd() *cobra.Command {
 			var err error
 
 			if nonInteractive {
-				cfg, err = setup.RunNonInteractive(role, nodeName, masterAddr, gossipPort, grpcPort, zmqPort)
+				cfg, err = setup.RunNonInteractive(role, nodeName, masterAddr, gossipPort, grpcPort)
 			} else {
 				cfg, err = setup.RunInteractive()
 			}
@@ -144,7 +144,9 @@ func setupCmd() *cobra.Command {
 	cmd.Flags().StringVar(&masterAddr, "master-addr", "", "Master address")
 	cmd.Flags().IntVar(&gossipPort, "gossip-port", 0, "Gossip port")
 	cmd.Flags().IntVar(&grpcPort, "grpc-port", 0, "gRPC port")
-	cmd.Flags().IntVar(&zmqPort, "zmq-port", 0, "ZMQ port")
+	// Accepted so that existing provisioning scripts keep working.
+	cmd.Flags().IntVar(&zmqPort, "zmq-port", 0, "")
+	_ = cmd.Flags().MarkDeprecated("zmq-port", "nothing listens on it any more")
 
 	return cmd
 }

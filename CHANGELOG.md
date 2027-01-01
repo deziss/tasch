@@ -2,6 +2,57 @@
 
 ## [Unreleased]
 
+## [v0.11.1] — unreleased
+
+Closes the known ways around Tasch's own protections. Read "Changed" before upgrading.
+
+### Changed — may need action
+
+- **Unknown configuration keys stop the start.** A config that failed to load used to be replaced by
+  the defaults, which have authentication off. Run `tasch config validate` first.
+- **Jobs no longer inherit the worker's environment**, which could include its token. They get `PATH`,
+  `HOME`, locale and similar; list anything else, such as proxy settings, in the new `pass_env`.
+- **Workers need a token with the `worker` or `admin` role.** A `user` token is refused.
+- **`strict` sandboxes see only selected files in `/etc`**, not the whole directory. List others in
+  `sandbox.readonly_paths`.
+- **Distributed jobs are subject to accounts, partitions and quotas**, like all other jobs. Every rank
+  and every array task counts against `max_queued_jobs`.
+- **`api.tls` without `tls.enabled` is an error.** It used to serve plaintext.
+- **`workspace.host_address` must be an IP address**, and IDE ports are published only there.
+- **Draining stops queued jobs from starting.** They run after the restart.
+
+### Security
+
+- The HTTP API's log stream requires a login, and every RPC now has an explicit list of roles. Any
+  user's token could previously receive other teams' jobs and secrets, or report false results.
+- Requests without an identity get no access; they were treated as an administrator.
+- Sandboxed jobs cannot read Tasch's config, token or TLS key.
+- Workspace containers run with fewer privileges and with limits, and keep secrets out of process
+  arguments and listings. Other web origins cannot control them.
+- GitHub Actions, build tools and base images are pinned. Releases are built with Go 1.27.5.
+
+### Fixed
+
+- A negative GPU count crashed the master. Invalid resources are now refused, and a panic in one
+  request no longer ends the process.
+- Idle workers were disconnected every few minutes with `too_many_pings`.
+- `tasch jobs logs` left open blocked the master's shutdown, and a stalled viewer could block
+  scheduling. Lines written while the backlog was being sent are no longer lost.
+- A gang whose ranks did not all fit in the queue left some of them there for ever. Gangs no longer
+  start on cordoned nodes.
+- The sandbox tests had been skipping themselves everywhere, and the end-to-end suite had been
+  failing unnoticed. CI now runs both.
+
+### Added
+
+- `--partition` and `--account` for `tasch jobs train`.
+- Limits on request size, open streams and shutdown time.
+
+### Known limits
+
+- Running several masters, and workspaces, are experimental. See `docs/SETUP.md` and
+  `docs/WORKSPACE_LIFECYCLE.md`.
+
 ## [v0.11.0] — 2026-12-30
 
 ### Added

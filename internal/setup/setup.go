@@ -66,7 +66,6 @@ func RunInteractive() (*config.Config, error) {
 	// Ports
 	cfg.Ports.Gossip = promptInt(reader, "  Gossip port [7946]: ", 7946)
 	cfg.Ports.GRPC = promptInt(reader, "  gRPC port [50051]: ", 50051)
-	cfg.Ports.ZMQ = promptInt(reader, "  ZMQ port [5555]: ", 5555)
 
 	// Access token, read without echoing. Every other value here is topology and can be typed in
 	// front of anyone; a credential cannot.
@@ -125,7 +124,7 @@ func promptToken(cfg *config.Config) {
 }
 
 // RunNonInteractive creates a config from flags.
-func RunNonInteractive(role, nodeName, masterAddr string, gossipPort, grpcPort, zmqPort int) (*config.Config, error) {
+func RunNonInteractive(role, nodeName, masterAddr string, gossipPort, grpcPort int) (*config.Config, error) {
 	cfg := config.DefaultConfig()
 
 	if role != "" {
@@ -146,9 +145,6 @@ func RunNonInteractive(role, nodeName, masterAddr string, gossipPort, grpcPort, 
 	}
 	if grpcPort > 0 {
 		cfg.Ports.GRPC = grpcPort
-	}
-	if zmqPort > 0 {
-		cfg.Ports.ZMQ = zmqPort
 	}
 
 	if cfg.Role == "worker" && cfg.MasterAddr == "" {

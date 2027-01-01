@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -447,7 +448,9 @@ func (s *schedulerServer) appendLog(jobID, level, msg string) {
 		entries = entries[len(entries)-maxLogEntriesPerJob:]
 	}
 	s.logStore[jobID] = entries
-	s.logMu.Unlock()
+	// Still under logMu: a viewer subscribing now has this line in its backlog or on its channel,
+	// never both and never neither. The sends below do not block.
+	defer s.logMu.Unlock()
 
 	s.subMu.Lock()
 	for _, ch := range s.logChannels[jobID] {
@@ -1108,20 +1111,17 @@ func (s *schedulerServer) StreamLogs(req *pb.LogStreamRequest, stream pb.Schedul
 		return err
 	}
 
+	// Copy the backlog and subscribe in one step, so no line falls between the two, and send
+	// only after letting go of the lock: every log line written anywhere needs it, and a viewer
+	// that stopped reading would otherwise hold up the scheduler.
 	jobID := req.JobId
-	s.logMu.Lock()
-	for _, entry := range s.logStore[jobID] {
-		if err := stream.Send(entry); err != nil {
-			s.logMu.Unlock()
-			return err
-		}
-	}
-	s.logMu.Unlock()
-
 	ch := make(chan *pb.LogMessage, 64)
+	s.logMu.Lock()
+	backlog := slices.Clone(s.logStore[jobID])
 	s.subMu.Lock()
 	s.logChannels[jobID] = append(s.logChannels[jobID], ch)
 	s.subMu.Unlock()
+	s.logMu.Unlock()
 
 	defer func() {
 		s.subMu.Lock()
@@ -1132,10 +1132,18 @@ func (s *schedulerServer) StreamLogs(req *pb.LogStreamRequest, stream pb.Schedul
 				break
 			}
 		}
+		if len(s.logChannels[jobID]) == 0 {
+			delete(s.logChannels, jobID)
+		}
 		s.subMu.Unlock()
 		close(ch)
 	}()
 
+	for _, entry := range backlog {
+		if err := stream.Send(entry); err != nil {
+			return err
+		}
+	}
 	for {
 		select {
 		case entry := <-ch:
@@ -1144,6 +1152,8 @@ func (s *schedulerServer) StreamLogs(req *pb.LogStreamRequest, stream pb.Schedul
 			}
 		case <-stream.Context().Done():
 			return nil
+		case <-s.ctx.Done():
+			return status.Error(codes.Unavailable, "master is shutting down")
 		}
 	}
 }
@@ -1736,6 +1746,11 @@ func schedulingTick(srv *schedulerServer) {
 		return
 	}
 	updateSchedulerGauges(srv)
+	// A drain waits for running jobs to finish, so it must not start more of them. Queued jobs
+	// stay queued and run after the restart.
+	if srv.draining.Load() {
+		return
+	}
 	failDoomedDependents(srv)
 	dispatchGangGroups(srv)
 
@@ -2861,7 +2876,7 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 	return &MasterHandle{
 		Cancel: func() {
 			shutdownCancel()
-			grpcServer.GracefulStop()
+			stopGRPC(grpcServer, grpcStopTimeout)
 			// The health/metrics server was never shut down: its goroutine and listener outlived
 			// the master, the port stayed bound so an in-process restart could not rebind, and
 			// /acknowledge_start kept mutating scheduler state after the scheduler was gone.

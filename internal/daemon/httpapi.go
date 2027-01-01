@@ -47,6 +47,8 @@ func startHTTPAPI(srv *schedulerServer, cfg *config.Config, authn *auth.Authenti
 	if cfg.API.Enabled {
 		path, handler := v1connect.NewSchedulerServiceHandler(
 			&connectAPI{srv: srv},
+			// After decompression, which the limit on the body cannot see.
+			connect.WithReadMaxBytes(maxRequestBytes),
 			connect.WithRecover(recoverConnect),
 			connect.WithInterceptors(connectAuthInterceptor{authn: authn}),
 		)
@@ -69,7 +71,7 @@ func startHTTPAPI(srv *schedulerServer, cfg *config.Config, authn *auth.Authenti
 		slog.Warn("api.mcp is set but authentication is disabled, so /mcp is not served; set auth.enabled")
 	}
 
-	root := withCORS(cfg.API.CORSOrigins, mux)
+	root := withCORS(cfg.API.CORSOrigins, http.MaxBytesHandler(mux, maxRequestBytes))
 
 	// Serve HTTP/2 without TLS as well as HTTP/1.1, so the endpoint answers gRPC and gRPC-Web
 	// clients even when TLS is terminated by a proxy in front of it. Connect itself only needs

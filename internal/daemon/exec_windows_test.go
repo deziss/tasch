@@ -411,7 +411,7 @@ func TestCmdShellRunsAWindowsCommand(t *testing.T) {
 
 	setWorkerShell("")
 	cmd, err := prepareCommand(context.Background(), "echo %COMPUTERNAME%",
-		[]string{"PATH=" + goodPATH()}, cg, nil)
+		jobEnvironment(os.Environ(), nil, nil), cg, nil)
 	if err != nil {
 		t.Fatalf("prepareCommand: %v", err)
 	}
@@ -444,7 +444,8 @@ func TestPowerShellQuotingSurvivesEncoding(t *testing.T) {
 	defer func() { _ = cg.Close() }()
 
 	setWorkerShell("")
-	env := []string{shellEnvVar + "=powershell", "PATH=" + goodPATH()}
+	// PowerShell never returns if it is started without the usual Windows variables.
+	env := jobEnvironment(os.Environ(), nil, map[string]string{shellEnvVar: "powershell"})
 	cmd, err := prepareCommand(context.Background(), command, env, cg, nil)
 	if err != nil {
 		t.Fatalf("prepareCommand: %v", err)

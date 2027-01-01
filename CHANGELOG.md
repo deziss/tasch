@@ -73,6 +73,10 @@ v0.11.1 release: this version includes it.
 - When a job was retried on a worker where its previous attempt was still ending, that attempt's
   cleanup deleted the new one's working directory and made it impossible to cancel.
 - Of several cordons or reservations made at the same moment, some could be forgotten by a restart.
+- On Windows, a job's CPU limit was 100 times too low, which made jobs extremely slow.
+- After a master restart, a worker could take a minute or more to become usable again if another worker
+  told it about the restart first.
+- The list of cluster members could be read while it was being changed.
 - With several masters, one could fail its very first start if the others had already elected a leader.
 - A negative GPU count crashed the master. Invalid resources are now refused, and a panic in one
   request no longer ends the process.

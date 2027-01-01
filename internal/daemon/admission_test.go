@@ -132,12 +132,15 @@ func TestDistributedJobIsQueuedWholeOrNotAtAll(t *testing.T) {
 }
 
 // connectWorkers subscribes fake workers, without which every dispatch is undone as undeliverable.
-func connectWorkers(t *testing.T, m *testMaster, nodes ...string) {
+func connectWorkers(t *testing.T, m *testMaster, nodes ...string) map[string]<-chan *pb.DispatchMessage {
 	t.Helper()
+	sent := make(map[string]<-chan *pb.DispatchMessage, len(nodes))
 	for _, node := range nodes {
-		_, stop := m.bus.Subscribe(node)
+		ch, stop := m.bus.Subscribe(node)
 		t.Cleanup(stop)
+		sent[node] = ch
 	}
+	return sent
 }
 
 func TestGangSchedulingSkipsCordonedNodes(t *testing.T) {

@@ -58,6 +58,9 @@ func (s *schedulerServer) admit(ctx context.Context, sub submission) (*admitted,
 	if s.draining.Load() {
 		return nil, status.Error(codes.Unavailable, "master is draining, not accepting new jobs")
 	}
+	if err := s.persist.Err(); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "not accepting jobs because they cannot be saved: %v", err)
+	}
 
 	// Negative amounts are not harmless: one would count as spare capacity in the resource
 	// arithmetic, and a negative GPU count panics the allocator.

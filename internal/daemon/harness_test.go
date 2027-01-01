@@ -11,6 +11,7 @@ import (
 	"github.com/deziss/tasch/internal/config"
 	"github.com/deziss/tasch/internal/ha"
 	"github.com/deziss/tasch/internal/policy"
+	"github.com/deziss/tasch/internal/store"
 	"github.com/deziss/tasch/pkg/matchmaker"
 	"github.com/deziss/tasch/pkg/scheduler"
 	"github.com/hashicorp/memberlist"
@@ -27,6 +28,9 @@ import (
 type testMaster struct {
 	*schedulerServer
 	bus *dispatchBus
+
+	// disk is where the master's changes are saved.
+	disk *testDisk
 
 	// nodes is the cluster membership the server sees, so a test can present exactly the
 	// hardware it means to reason about.
@@ -67,9 +71,16 @@ func newTestMaster(t *testing.T, opts ...testMasterOption) *testMaster {
 	reservations := ha.NewReservations()
 	bus := newDispatchBus()
 
+	disk := newTestDisk()
+	persist := store.NewWriter(disk.save)
+	t.Cleanup(func() { disk.heal(); _ = persist.Close() })
+	queue.OnJobChange = persist.Job
+	queue.OnGroupChange = persist.Group
+
 	draining := &atomic.Bool{}
 	srv := &schedulerServer{
 		queue:           queue,
+		persist:         persist,
 		eval:            eval,
 		bus:             bus,
 		fairshare:       fairshare,
@@ -88,7 +99,7 @@ func newTestMaster(t *testing.T, opts ...testMasterOption) *testMaster {
 		logChannels:     make(map[string][]chan *pb.LogMessage),
 	}
 
-	tm := &testMaster{schedulerServer: srv, bus: bus}
+	tm := &testMaster{schedulerServer: srv, bus: bus, disk: disk}
 	srv.members = func() []*memberlist.Node { return tm.nodes }
 	return tm
 }

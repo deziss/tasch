@@ -60,7 +60,9 @@ func (s *schedulerServer) CreateReservation(ctx context.Context, req *pb.CreateR
 	if err := s.state.AddReservation(res); err != nil {
 		return nil, leaderRedirect(s, err)
 	}
-	s.persistReservations()
+	if err := s.persistReservations(); err != nil {
+		return nil, err
+	}
 
 	slog.Warn("nodes reserved", "reservation_id", res.ID, "nodes", res.Nodes,
 		"start", res.Start, "end", res.End, "maintenance", res.Maintenance(), "reason", res.Reason)
@@ -81,7 +83,9 @@ func (s *schedulerServer) DeleteReservation(ctx context.Context, req *pb.DeleteR
 	if err != nil {
 		return nil, leaderRedirect(s, err)
 	}
-	s.persistReservations()
+	if err := s.persistReservations(); err != nil {
+		return nil, err
+	}
 	if deleted {
 		slog.Info("reservation released", "reservation_id", req.ReservationId)
 	}

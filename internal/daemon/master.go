@@ -57,6 +57,7 @@ type schedulerServer struct {
 	bus       *dispatchBus
 	fairshare *scheduler.FairshareCalculator
 	store     *store.Store
+	persist   *store.Writer
 	cfg       *config.Config
 	draining  *atomic.Bool
 	ctx       context.Context
@@ -680,6 +681,23 @@ func someNodeReportsAll(ads []string, attrs []string) bool {
 }
 
 func (s *schedulerServer) SubmitJob(ctx context.Context, req *pb.SubmitJobRequest) (*pb.SubmitJobResponse, error) {
+	resp, err := s.submitJob(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	what := "job " + resp.JobId
+	if resp.ArrayId != "" {
+		what = fmt.Sprintf("array %s, first job %s", resp.ArrayId, resp.JobId)
+	}
+	if err := s.confirmSaved(ctx, what); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// submitJob queues the work. The caller waits for the disk, after the quota lock is released:
+// otherwise every submission would need a disk write of its own.
+func (s *schedulerServer) submitJob(ctx context.Context, req *pb.SubmitJobRequest) (*pb.SubmitJobResponse, error) {
 	var array *arraySpec
 	jobs := 1
 	if req.Array != "" {
@@ -792,7 +810,10 @@ func (s *schedulerServer) submitArray(req *pb.SubmitJobRequest, spec *arraySpec,
 		ids = append(ids, job.ID)
 	}
 
-	if err := s.state.EnqueueBatch(jobs); err != nil {
+	done := s.persist.Together()
+	err := s.state.EnqueueBatch(jobs)
+	done()
+	if err != nil {
 		return nil, s.enqueueError("array", err)
 	}
 
@@ -823,6 +844,17 @@ func arrayTaskEnv(base map[string]string, arrayID string, index, count int) map[
 }
 
 func (s *schedulerServer) SubmitDistributedJob(ctx context.Context, req *pb.SubmitDistributedJobRequest) (*pb.SubmitDistributedJobResponse, error) {
+	resp, err := s.submitDistributedJob(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.confirmSaved(ctx, fmt.Sprintf("group %s, first job %s", resp.GroupId, resp.JobIds[0])); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (s *schedulerServer) submitDistributedJob(ctx context.Context, req *pb.SubmitDistributedJobRequest) (*pb.SubmitDistributedJobResponse, error) {
 	// A group of zero ranks registers a gang that can never be satisfied and never fails: it
 	// occupies a slot in the pending-group list for the whole gang timeout and reports nothing.
 	if req.NumNodes < 1 || req.NumNodes > maxGroupNodes {
@@ -883,7 +915,9 @@ func (s *schedulerServer) SubmitDistributedJob(ctx context.Context, req *pb.Subm
 		return nil, status.Errorf(codes.InvalidArgument, "this job can never start: %s", reason)
 	}
 
-	// All ranks or none: a partial gang can never start, and its ranks would sit in the queue.
+	// All ranks or none: a partial gang can never start, and its ranks would sit in the queue. The
+	// group is saved with them, because without it nothing starts or times out the ranks.
+	defer s.persist.Together()()
 	if err := s.state.EnqueueBatch(jobs); err != nil {
 		return nil, s.enqueueError("distributed job", err)
 	}
@@ -912,29 +946,37 @@ func (s *schedulerServer) CancelJob(ctx context.Context, req *pb.CancelJobReques
 		return nil, err
 	}
 	job, ok := s.state.Cancel(req.JobId)
+	if ok {
+		s.stopOnWorker(job)
+		s.appendLog(req.JobId, "INFO", "Job cancelled by user")
+	}
+	// Also when there was nothing to cancel: the cancel that did it may not be saved.
+	if err := s.confirmSaved(ctx, "job "+req.JobId); err != nil {
+		return nil, err
+	}
 	if !ok {
 		if job != nil {
 			return &pb.CancelJobResponse{JobId: req.JobId, Status: job.State, Message: fmt.Sprintf("Already %s", job.State)}, nil
 		}
 		return &pb.CancelJobResponse{JobId: req.JobId, Status: "NOT_FOUND", Message: "Job not found"}, nil
 	}
-	// Release resource allocation
-	if job.WorkerNode != "" {
-		s.gpuTracker.Release(job.ID)
-	}
-	if job.WorkerNode != "" {
-		if err := s.bus.Send(job.WorkerNode, &pb.DispatchMessage{
-			JobId: job.ID, Action: "cancel", Attempt: job.Attempt,
-		}); err != nil {
-			// The cancel had no acknowledgement and no retry before either: a dropped one left
-			// the job running on the worker while the master had already released its
-			// resources. At least make the divergence visible.
-			logging.Job(job.ID).Error("could not deliver cancel", "node", job.WorkerNode, "error", err)
-			s.appendLog(job.ID, "WARN", fmt.Sprintf("Cancel could not be delivered to %s: %v", job.WorkerNode, err))
-		}
-	}
-	s.appendLog(req.JobId, "INFO", "Job cancelled by user")
 	return &pb.CancelJobResponse{JobId: req.JobId, Status: "CANCELLED", Message: "Cancelled"}, nil
+}
+
+// stopOnWorker releases what a cancelled job held and tells its worker to stop it.
+func (s *schedulerServer) stopOnWorker(job *scheduler.Job) {
+	if job.WorkerNode == "" {
+		return
+	}
+	s.gpuTracker.Release(job.ID)
+	if err := s.bus.Send(job.WorkerNode, &pb.DispatchMessage{
+		JobId: job.ID, Action: "cancel", Attempt: job.Attempt,
+	}); err != nil {
+		// At least make the divergence visible: the job may still run on the worker while its
+		// resources are already released here.
+		logging.Job(job.ID).Error("could not deliver cancel", "node", job.WorkerNode, "error", err)
+		s.appendLog(job.ID, "WARN", fmt.Sprintf("Cancel could not be delivered to %s: %v", job.WorkerNode, err))
+	}
 }
 
 func (s *schedulerServer) GetJobStatus(ctx context.Context, req *pb.GetJobStatusRequest) (*pb.GetJobStatusResponse, error) {
@@ -943,6 +985,12 @@ func (s *schedulerServer) GetJobStatus(ctx context.Context, req *pb.GetJobStatus
 	job, ok := s.queue.GetJob(req.JobId)
 	if ok && !auth.CanAccessJob(caller, job.User) {
 		return nil, auth.ErrJobForbidden(req.JobId)
+	}
+	// A state that a crash could still undo must not be shown as fact.
+	saveCtx, cancel := context.WithTimeout(ctx, saveTimeout)
+	defer cancel()
+	if err := s.persist.JobSaved(saveCtx, req.JobId); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "job %s has changes that are not saved yet: %v", req.JobId, err)
 	}
 	if !ok {
 		if s.store != nil {
@@ -1351,7 +1399,9 @@ func (s *schedulerServer) CordonNode(ctx context.Context, req *pb.CordonNodeRequ
 		}
 		// The replicated log is the durable record under HA, but a single master still needs
 		// its own copy on disk, or a cordon would not survive a restart.
-		s.persistCordons()
+		if err := s.persistCordons(); err != nil {
+			return nil, err
+		}
 		msg := "node returned to service"
 		if !was {
 			msg = "node was not cordoned"
@@ -1367,7 +1417,9 @@ func (s *schedulerServer) CordonNode(ctx context.Context, req *pb.CordonNodeRequ
 	if err := s.state.Cordon(req.NodeName, reason, time.Now()); err != nil {
 		return nil, leaderRedirect(s, err)
 	}
-	s.persistCordons()
+	if err := s.persistCordons(); err != nil {
+		return nil, err
+	}
 	slog.Warn("node cordoned", "node", req.NodeName, "reason", reason, "drain", req.Drain)
 
 	var cancelled int32
@@ -1388,6 +1440,9 @@ func (s *schedulerServer) CordonNode(ctx context.Context, req *pb.CordonNodeRequ
 		slog.Warn("node drained", "node", req.NodeName, "jobs_cancelled", cancelled)
 	}
 
+	if err := s.confirmSaved(ctx, "node "+req.NodeName); err != nil {
+		return nil, err
+	}
 	message := "node cordoned; running jobs will finish"
 	if req.Drain {
 		message = fmt.Sprintf("node drained; %d running job(s) cancelled", cancelled)
@@ -1402,9 +1457,9 @@ func (s *schedulerServer) CordonNode(ctx context.Context, req *pb.CordonNodeRequ
 // Reservations describe planned work — a maintenance window agreed with the people who own the
 // machines. A master restart forgetting them would silently let jobs back onto nodes that are
 // about to be taken away.
-func (s *schedulerServer) persistReservations() {
+func (s *schedulerServer) persistReservations() error {
 	if s.store == nil {
-		return
+		return nil
 	}
 	snapshot := s.reservations.Snapshot()
 	encoded := make(map[string][]byte, len(snapshot))
@@ -1418,7 +1473,9 @@ func (s *schedulerServer) persistReservations() {
 	}
 	if err := s.store.SaveReservations(encoded); err != nil {
 		slog.Error("could not persist reservations", "error", err)
+		return status.Errorf(codes.Unavailable, "this takes effect now but could not be saved, so a restart would undo it: %v", err)
 	}
+	return nil
 }
 
 // expireReservations removes windows that have closed.
@@ -1435,15 +1492,15 @@ func (s *schedulerServer) expireReservations() {
 			slog.Info("reservation window closed", "reservation_id", id)
 		}
 	}
-	s.persistReservations()
+	_ = s.persistReservations() // logged there, and repeated on the next expiry
 }
 
 // persistCordons writes the cordon set so it survives a restart.
 //
 // With HA on the replicated log is already durable, but a single master still needs this.
-func (s *schedulerServer) persistCordons() {
+func (s *schedulerServer) persistCordons() error {
 	if s.store == nil {
-		return
+		return nil
 	}
 	encoded := make(map[string][]byte)
 	for node, entry := range s.cordons.Snapshot() {
@@ -1455,7 +1512,9 @@ func (s *schedulerServer) persistCordons() {
 	}
 	if err := s.store.SaveCordons(encoded); err != nil {
 		slog.Error("could not persist cordons", "error", err)
+		return status.Errorf(codes.Unavailable, "this takes effect now but could not be saved, so a restart would undo it: %v", err)
 	}
+	return nil
 }
 
 // leaderRedirect turns a replication failure into a gRPC error a client can act on.
@@ -1537,11 +1596,25 @@ func (s *schedulerServer) WatchDispatch(req *pb.WatchDispatchRequest, stream pb.
 }
 
 func (s *schedulerServer) ReportResult(ctx context.Context, req *pb.ReportResultRequest) (*pb.ReportResultResponse, error) {
+	s.recordResult(req)
+	// Also when the result was ignored: the job may have ended through an earlier report, whose
+	// save failed. The worker keeps reporting until this succeeds.
+	if err := s.confirmSaved(ctx, "job "+req.JobId); err != nil {
+		return nil, err
+	}
+	return &pb.ReportResultResponse{Acknowledged: true}, nil
+}
+
+// recordResult applies a worker's result. The result and everything that follows from it, such as a
+// retry or the end of a gang, are saved together.
+func (s *schedulerServer) recordResult(req *pb.ReportResultRequest) {
+	defer s.persist.Together()()
+
 	// Look the job up before recording anything: a result from a superseded dispatch must not
 	// change state at all.
 	job, ok := s.queue.GetJob(req.JobId)
 	if !ok {
-		return &pb.ReportResultResponse{Acknowledged: true}, nil
+		return
 	}
 
 	// Fencing check. A worker that lost its acknowledgement keeps running the job while the
@@ -1555,7 +1628,7 @@ func (s *schedulerServer) ReportResult(ctx context.Context, req *pb.ReportResult
 		staleResultsTotal.Inc()
 		logging.Job(req.JobId).Warn("ignoring stale result from a superseded dispatch",
 			"reported_attempt", req.Attempt, "current_attempt", job.Attempt)
-		return &pb.ReportResultResponse{Acknowledged: true}, nil
+		return
 	}
 
 	// A result for a job that is no longer RUNNING belongs to a dispatch that has already been
@@ -1567,7 +1640,7 @@ func (s *schedulerServer) ReportResult(ctx context.Context, req *pb.ReportResult
 		staleResultsTotal.Inc()
 		logging.Job(req.JobId).Info("ignoring a result for a job that is no longer running",
 			"state", job.State, "worker", req.WorkerNode)
-		return &pb.ReportResultResponse{Acknowledged: true}, nil
+		return
 	}
 
 	// The job reported in, so it is no longer awaiting a start handshake. Without this the
@@ -1625,15 +1698,13 @@ func (s *schedulerServer) ReportResult(ctx context.Context, req *pb.ReportResult
 				// Master is shutting down
 			}
 		}(req.JobId)
-		return &pb.ReportResultResponse{Acknowledged: true}, nil
+		return
 	}
 
 	// Dead letter queue for exhausted retries
-	if !req.Success && job.RetryCount >= job.MaxRetries && job.MaxRetries > 0 && s.store != nil {
+	if !req.Success && job.RetryCount >= job.MaxRetries && job.MaxRetries > 0 {
 		deadLettersTotal.Inc()
-		if err := s.store.SaveDeadLetter(job); err != nil {
-			logging.Job(job.ID).Error("could not record dead letter", "error", err)
-		}
+		s.persist.DeadLetter(job)
 		s.appendLog(req.JobId, "ERROR", fmt.Sprintf("All %d retries exhausted, moved to dead letter queue", job.MaxRetries))
 	}
 
@@ -1656,7 +1727,6 @@ func (s *schedulerServer) ReportResult(ctx context.Context, req *pb.ReportResult
 		s.appendLog(req.JobId, "ERROR", req.Error)
 	}
 	logging.Job(req.JobId).Info("result recorded", "status", resultStatus, "worker", req.WorkerNode, "duration_seconds", dur)
-	return &pb.ReportResultResponse{Acknowledged: true}, nil
 }
 
 func (s *schedulerServer) handleGroupCompletion(groupID, completedJobID string, success bool) {
@@ -1756,6 +1826,11 @@ func schedulingTick(srv *schedulerServer) {
 		return
 	}
 	updateSchedulerGauges(srv)
+	// Acting on changes that are not on disk would spread them to workers and dependent jobs, where
+	// a restart cannot take them back.
+	if srv.persist.Err() != nil {
+		return
+	}
 	// A drain waits for running jobs to finish, so it must not start more of them. Queued jobs
 	// stay queued and run after the restart.
 	if srv.draining.Load() {
@@ -1932,6 +2007,10 @@ func dispatchTopJob(srv *schedulerServer, members []*memberlist.Node, adm *admis
 	if !ok || job == nil {
 		return false
 	}
+	if !srv.dispatchesSaved() {
+		srv.state.RequeueRunning(job.ID)
+		return false
+	}
 
 	dispatchJob(srv, job, selectedNode, attempt)
 	return true
@@ -1966,6 +2045,10 @@ func backfillOntoIdleNodes(srv *schedulerServer, members []*memberlist.Node, adm
 		job, attempt, ok := srv.state.Dispatch(candidate.ID, memberName)
 		if !ok || job == nil {
 			continue
+		}
+		if !srv.dispatchesSaved() {
+			srv.state.RequeueRunning(job.ID)
+			return
 		}
 		logging.Job(job.ID).Info("backfilled", "node", memberName)
 		srv.appendLog(job.ID, "INFO", fmt.Sprintf("Backfilled onto %s", memberName))
@@ -2091,8 +2174,15 @@ func tryDispatchGroup(srv *schedulerServer, group *scheduler.JobGroup) {
 	rank0Addr := matchedMembers[0].Addr.String()
 	slog.Info("dispatching gang group", "group_id", group.GroupID, "nodes", group.NumNodes, "rank0_addr", rank0Addr)
 
+	// Decide and save the whole gang before sending any of it.
+	type placed struct {
+		job     *scheduler.Job
+		node    string
+		attempt int64
+	}
+	var ranks []placed
+	done := srv.persist.Together()
 	for i, job := range queuedJobs {
-		job.EnvVars["MASTER_ADDR"] = rank0Addr
 		// A gang's ranks must agree on node spelling too: MASTER_ADDR is an address, but the
 		// node name is what the bus and the tracker key on.
 		nodeName := canonicalNode(matchedMembers[i].Name)
@@ -2101,13 +2191,29 @@ func tryDispatchGroup(srv *schedulerServer, group *scheduler.JobGroup) {
 			logging.Job(job.ID).Warn("gang rank could not be dispatched", "node", nodeName)
 			continue
 		}
-		// The replicated copy has no MASTER_ADDR, which is decided here at dispatch time.
+		// MASTER_ADDR is decided here at dispatch time, so the scheduler's copy does not have it.
+		job.EnvVars["MASTER_ADDR"] = rank0Addr
 		dispatched.EnvVars = job.EnvVars
-		dispatchJob(srv, dispatched, nodeName, attempt)
-		srv.appendLog(job.ID, "INFO", fmt.Sprintf("Gang-scheduled: rank %d → %s (master=%s)", i, nodeName, rank0Addr))
+		ranks = append(ranks, placed{dispatched, nodeName, attempt})
 	}
 	if err := srv.state.SetGroupState(group.GroupID, "RUNNING"); err != nil {
 		slog.Error("could not replicate group state change", "error", err)
+	}
+	done()
+
+	if !srv.dispatchesSaved() {
+		defer srv.persist.Together()()
+		for _, rank := range ranks {
+			srv.state.RequeueRunning(rank.job.ID)
+		}
+		if err := srv.state.SetGroupState(group.GroupID, "PENDING"); err != nil {
+			slog.Error("could not replicate group state change", "error", err)
+		}
+		return
+	}
+	for i, rank := range ranks {
+		dispatchJob(srv, rank.job, rank.node, rank.attempt)
+		srv.appendLog(rank.job.ID, "INFO", fmt.Sprintf("Gang-scheduled: rank %d → %s (master=%s)", i, rank.node, rank0Addr))
 	}
 }
 
@@ -2142,6 +2248,10 @@ func maintenanceLoop(ctx context.Context, srv *schedulerServer) {
 				slog.Info("resource accounting corrected", "dropped", dropped, "rebooked", rebooked)
 			}
 
+			// What is pruned is read from the database afterwards, so it has to be there.
+			if srv.persist.Err() != nil || !srv.dispatchesSaved() {
+				continue
+			}
 			if pruned, err := srv.state.PruneTerminal(terminalMaxAge); err == nil && pruned > 0 {
 				srv.pruneLogs()
 				slog.Info("released finished jobs from memory", "count", pruned)
@@ -2396,13 +2506,13 @@ func startHealthAndMetrics(srv *schedulerServer, cfg *config.Config) *http.Serve
 	})
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
 		members := srv.clusterMembers()
-		if len(members) == 0 {
-			w.WriteHeader(503)
-			_, _ = w.Write([]byte(`{"status":"not_ready","reason":"no cluster members"}`))
+		w.Header().Set("Content-Type", "application/json")
+		if ok, reason := srv.readiness(); !ok {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "not_ready", "reason": reason})
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(200)
+		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"status": "ready", "members": len(members),
 			"queue_depth": srv.queue.QueueLen(), "draining": srv.draining.Load(),
@@ -2495,81 +2605,30 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 		fairshare.MaxPenalty = 0
 	}
 
-	type dbWriteOp struct {
-		job   *scheduler.Job
-		group *scheduler.JobGroup
-	}
-	dbWriteChan := make(chan dbWriteOp, 1000)
-	var dbWg sync.WaitGroup
-
-	dbWg.Add(1)
-	go func() {
-		defer dbWg.Done()
-		for op := range dbWriteChan {
-			dbWriteQueueDepth.Set(float64(len(dbWriteChan)))
-			if op.job != nil {
-				if err := db.SaveJob(op.job); err != nil {
-					dbWriteErrorsTotal.Inc()
-					logging.Job(op.job.ID).Error("failed to persist job", "error", err)
-				}
-			}
-			if op.group != nil {
-				if err := db.SaveGroup(op.group); err != nil {
-					dbWriteErrorsTotal.Inc()
-					slog.Error("failed to persist group", "group_id", op.group.GroupID, "error", err)
-				}
-			}
-		}
-	}()
-
+	persist := store.NewWriter(saveWithMetrics(db))
 	cleanDB := func() {
-		close(dbWriteChan)
-		dbWg.Wait()
+		if err := persist.Close(); err != nil {
+			slog.Error("stopped with unsaved changes", "error", err)
+		}
 		func() { _ = db.Close() }()
 	}
 
-	// Wire persistence hooks
-	queue.OnJobChange = func(job *scheduler.Job) {
-		dbWriteChan <- dbWriteOp{job: job}
+	// Restore before wiring the hooks: what was just read needs no saving.
+	saved, err := db.LoadJobs()
+	if err != nil {
+		cleanDB()
+		return nil, fmt.Errorf("load saved jobs: %w", err)
 	}
-	queue.OnGroupChange = func(group *scheduler.JobGroup) {
-		dbWriteChan <- dbWriteOp{group: group}
-	}
+	orphaned := restoreJobs(queue, saved)
+	queue.OnJobChange = persist.Job
+	queue.OnGroupChange = persist.Group
 
-	// Restore state from BoltDB
-	var orphaned []string
-	if jobs, err := db.LoadJobs(); err == nil {
-		restored := 0
-		for _, job := range jobs {
-			switch job.State {
-			case scheduler.StateQueued:
-				if err := queue.Enqueue(job); err != nil {
-					logging.Job(job.ID).Error("could not re-queue on restore", "error", err)
-				}
-				restored++
-			case scheduler.StateRunning:
-				// Do not fail it. The worker is very likely still executing this job: failing it
-				// here left the process running while the new master's empty resource accounting
-				// believed the node was idle, immediately oversubscribing it, and discarded the
-				// real result when it eventually arrived.
-				//
-				// Keep the job RUNNING and let its worker claim it when it reconnects.
-				// reapUnclaimedJobs fails whatever nobody claims.
-				queue.RestoreRunning(job)
-				orphaned = append(orphaned, job.ID)
-			}
-		}
-		if restored > 0 {
-			slog.Info("restored queued jobs from disk", "count", restored)
-		}
-		if len(orphaned) > 0 {
-			slog.Warn("jobs were running when the master stopped; waiting for their workers to reconnect and claim them",
-				"count", len(orphaned), "grace_period", adoptionGracePeriod)
-		}
+	groups, err := db.LoadGroups()
+	if err != nil {
+		cleanDB()
+		return nil, fmt.Errorf("load saved groups: %w", err)
 	}
-	if groups, err := db.LoadGroups(); err == nil {
-		restoreGroups(queue, groups, db.SaveGroup)
-	}
+	restoreGroups(queue, groups, db.SaveGroup)
 	if usage, err := db.LoadFairshare(); err == nil && len(usage) > 0 {
 		fairshare.Restore(usage)
 		slog.Info("restored fairshare data", "users", len(usage))
@@ -2701,7 +2760,7 @@ func StartMaster(cfg *config.Config) (*MasterHandle, error) {
 
 	srv := &schedulerServer{
 		disc: disc, queue: queue, eval: eval, bus: bus, fairshare: fairshare,
-		store: db, cfg: cfg, draining: draining, cb: cb, gpuTracker: gt,
+		store: db, persist: persist, cfg: cfg, draining: draining, cb: cb, gpuTracker: gt,
 		cordons: cordons, state: stateStore, raftNode: raftNode, policy: pol, reservations: reservations,
 		dispatchPending: make(map[string]time.Time),
 		logStore:        make(map[string][]*pb.LogMessage), logChannels: make(map[string][]chan *pb.LogMessage),

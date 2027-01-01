@@ -17,7 +17,7 @@ func newTestServer() *schedulerServer {
 	if err != nil {
 		panic(err)
 	}
-	return &schedulerServer{
+	return &schedulerServer{persist: testPersist(),
 		queue:           scheduler.NewGlobalScheduler(),
 		policy:          pol,
 		cb:              newCircuitBreaker(),
